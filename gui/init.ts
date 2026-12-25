@@ -50,6 +50,10 @@ export default plugin.defineWindow(ctx=>{
   const server=ctx.GetService("Server")
   const toast=ctx.GetService("Toast")
   const auto=ctx.GetService("Store").Value("automatic",false)
+  const formatMode=ctx.GetService("Store").Value("format","auto")
+  const formats=["auto","audio","text"] as const
+  const formatLabels=["Формат: авто","Голос","Текст"]
+  function formatIndex(){return Math.max(0,formats.findIndex(mode=>mode===formatMode.Get()))}
   const transcribe=ctx.GetService("Store").Value("transcribe",true)
   const save=ctx.GetService("Store").Value("archive",false)
   const folder=ctx.GetService("Store").Value("folder","")
@@ -112,7 +116,10 @@ export default plugin.defineWindow(ctx=>{
   })
   const maxBytes=maxSeconds*32000
   let phase="idle", session="", directory="", generation=0, since=0
-  let draft="", draftAgent:string|null=null, draftVariant:string|undefined
+  let draft="", draftAgent:string|null=null
+  let provider="", model="", variant:string|undefined
+  let format:"audio"|"text"="audio"
+  let beforeUncertainInsertion:string|undefined
   function activeDraft(){
     return tabs.List().find(t=>t.active && t.kind==="draft")?.id
   }
@@ -137,27 +144,76 @@ export default plugin.defineWindow(ctx=>{
     stopPreview()
     clip=undefined
     transcriptFailed=false
+    beforeUncertainInsertion=undefined
     session=""
     draft=""
     set("idle")
   }
+  function sameComposer(){
+    const same=draft ? activeDraft()===draft && composer.Active() && !app.Route().sessionId &&
+      composer.Agent()===draftAgent : session && composer.Active() && app.Route().sessionId===session
+    return same && server.IsLocal() && directory===composer.Directory()
+  }
   function valid(){
     const m=composer.Model()
-    const same=draft ? activeDraft()===draft && composer.Active() && !app.Route().sessionId &&
-      composer.Agent()===draftAgent && m?.variant===draftVariant : session && app.Route().sessionId===session
-    return same && server.IsLocal() &&
-      directory===composer.Directory() && m?.providerId==="openai" && m.modelId==="gpt-6.3-astra"
+    return sameComposer() && !!provider && !!model &&
+      m?.providerId===provider && m.modelId===model && m.variant===variant
   }
   function fail(e:unknown){
     reset()
     toast.Error("Astra Voice",e instanceof Error?e.message:"Не удалось обработать запись.")
   }
   async function rpc(method:string,input:Record<string,string>){
-    const res=await server.RpcAsync("astra-voice",method,input,{directory,timeout:method==="transcribe"?100:15})
+    const res=await server.RpcAsync("astra-voice",method,input,{directory,timeout:method==="local"?120:method==="transcribe"?100:15})
     const out=res.json?.output
     if(!res.ok || !out) throw Error("Сервер Astra Voice недоступен. Проверьте подключение плагина.")
     if(out.reason) throw Error(out.reason)
     return out
+  }
+  async function submitNative(token:number,expected:string){
+    composer.Focus()
+    await task.wait()
+    if(token!==generation || !valid() || composer.Text()!==expected)throw Error()
+    submitting=true
+    const action=await ctx.GetService("Process").RunAsync({
+      program:"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+      args:["-NoProfile","-NonInteractive","-WindowStyle","Hidden","-Command",submitScript],
+      env:{ASTRA_EXPECTED:expected},timeout:8
+    })
+    if(token!==generation)return
+    if(action.ok)await task.wait(0.35)
+    if(token!==generation)return
+    if(action.ok && valid() && composer.IsEmpty()){reset();return}
+    throw Error()
+  }
+  async function sendText(data:string,token:number,initialText:string,hadDraft:boolean){
+    let expected:string|undefined
+    try{
+      if(beforeUncertainInsertion!==undefined && beforeUncertainInsertion!==initialText)
+        throw Error("Проверьте текст в черновике, прежде чем повторить отправку.")
+      beforeUncertainInsertion=undefined
+      set("transcribing")
+      const {text}=await rpc("local",{audio:data})
+      if(token!==generation)return
+      if(!valid() || initialText!==composer.Text() || hadDraft!==!composer.IsEmpty())
+        throw Error("Чат, модель или черновик изменились.")
+      if(typeof text!=="string" || !text.trim())throw Error("Нет распознанного текста.")
+      set("sending")
+      if(composer.SetSelection(initialText.length,initialText.length)===false)throw Error()
+      const addition=(initialText?"\n":"")+text.trim()
+      expected=initialText+addition
+      composer.InsertText(addition)
+      await submitNative(token,expected)
+    }catch(e){
+      if(token!==generation)return
+      submitting=false
+      if(expected){
+        if(sameComposer() && composer.Text()===expected)composer.SetText(initialText)
+        else beforeUncertainInsertion=initialText
+      }
+      set("review")
+      toast.Error("Astra Voice",e instanceof Error && e.message?e.message:"Не удалось отправить текст. Запись можно прослушать или отправить ещё раз.")
+    }
   }
   async function send(voiceOnly=false){
     if(phase!=="review" || !clip) return
@@ -197,6 +253,10 @@ export default plugin.defineWindow(ctx=>{
           return
         }
       }
+      if(format==="text"){
+        await sendText(data,token,initialText,hadDraft)
+        return
+      }
       // Only Desktop can submit the composer's native files and notes.
       if(!composer.IsEmpty()){
         const text=composer.Text().replace(/\n?(?:\[Astra Voice · (?:[A-Za-z0-9_-]{43}|[a-f0-9]{16})\]|🎙[\ufe00-\ufe0f]{64})$/,'')
@@ -211,21 +271,8 @@ export default plugin.defineWindow(ctx=>{
           if(composer.Text()!==text || composer.IsEmpty())throw Error()
           if(composer.SetSelection(text.length,text.length)===false)throw Error()
           composer.InsertText((text?"\n":"")+tag)
-          composer.Focus()
-          await task.wait()
           const expected=text+(text?"\n":"")+tag
-          if(token!==generation || !valid() || composer.Text()!==expected)throw Error()
-          submitting=true
-          const action=await ctx.GetService("Process").RunAsync({
-            program:"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
-            args:["-NoProfile","-NonInteractive","-WindowStyle","Hidden","-Command",submitScript],
-            env:{ASTRA_EXPECTED:expected},timeout:8
-          })
-          if(token!==generation)return
-          if(action.ok)await task.wait(0.35)
-          if(token!==generation)return
-          if(composer.IsEmpty()){reset();return}
-          throw Error()
+          await submitNative(token,expected)
         }catch{
           if(token!==generation)return
           submitting=false
@@ -242,9 +289,9 @@ export default plugin.defineWindow(ctx=>{
       if(draft && !session){
         set("creating")
         try{
-          const model={providerID:"openai",id:"gpt-6.3-astra",...(draftVariant?{variant:draftVariant}:{})}
+          const targetModel={providerID:provider,id:model,...(variant?{variant}:{})}
           const result=await server.RequestAsync("POST","/api/session",{
-            location:{directory},model,...(draftAgent?{agent:draftAgent}:{})
+            location:{directory},model:targetModel,...(draftAgent?{agent:draftAgent}:{})
           },{server:"local",timeout:20})
           if(token!==generation) return
           const id=result.json?.data?.id
@@ -295,7 +342,7 @@ export default plugin.defineWindow(ctx=>{
         return
       }
       if(token!==generation) return
-      if(!valid()) throw Error("Не удалось подтвердить сессию.")
+      if(!valid() || !composer.IsEmpty()) throw Error("Чат, модель или черновик изменились.")
       const result=await server.RequestAsync("POST",`/api/session/${session}/prompt`,{text,metadata:{astraVoice:true}},{directory})
       if(token!==generation) return
       if(!result.ok) throw Error("Не удалось подтвердить отправку. Проверьте чат.")
@@ -350,21 +397,27 @@ export default plugin.defineWindow(ctx=>{
     const token=++generation
     session=props.sessionId
     directory=composer.Directory()
+    const selected=composer.Model()
+    provider=selected?.providerId||""
+    model=selected?.modelId||""
+    variant=selected?.variant
     if(!session){
       draft=activeDraft()||""
       draftAgent=composer.Agent()
-      draftVariant=composer.Model()?.variant
     }
     set("opening")
     try {
-      if(!directory || !valid()) throw Error("Выберите локальную папку и модель OpenAI GPT-6.3 Astra.")
-      await rpc("check",{})
+      if(!directory || !valid()) throw Error("Выберите модель в локальном чате.")
+      const route=await rpc("route",{provider,model,mode:formats[formatIndex()]})
       if(token!==generation) return
       if(!valid()) throw Error("Чат или модель изменились.")
+      if(route.format!=="audio" && route.format!=="text") throw Error("Не удалось определить формат отправки.")
+      format=route.format
       const handle=await audio.StartCaptureAsync({format:"wav",sampleRate:16000,channels:1,maxSeconds})
       if(token!==generation){handle?.Cancel();return}
       if(!handle) throw Error("Нет доступа к микрофону.")
       capture=handle
+      if(!valid()) throw Error("Чат или модель изменились.")
       since=Date.now()
       set("recording")
       tick()
@@ -385,8 +438,15 @@ export default plugin.defineWindow(ctx=>{
   pill("mode",()=>phase==="idle"?(auto.Get()?"Автоотправка":"С подтверждением"):"",()=>{
     if(phase==="idle"){auto.Set(!auto.Get());changed.Fire()}
   })
+  pill("format",()=>phase==="idle"?formatLabels[formatIndex()]:"",()=>{
+    if(phase==="idle"){
+      formatMode.Set(formats[(formatIndex()+1)%formats.length])
+      changed.Fire()
+    }
+  })
   pill("play",()=>phase==="review"?(playing?"■ Остановить":"Прослушать"):"",async()=>{
     if(!clip || phase!=="review") return
+    if(!valid()) return fail(Error("Чат или модель изменились."))
     if(playing) return stopPreview()
     const preview={}
     playing=preview

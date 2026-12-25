@@ -29,12 +29,14 @@ function setup({deny=false,reason='',missing=false}={}) {
       state.opened++
       return deny?null:{Cancel(){},Recording:()=>!state.ended,StopAsync:async()=>state.wav||bytes}
     }},
-    Composer:{Model:()=>({providerId:'openai',modelId:'gpt-6.3-astra',variant:'high'}),Directory:()=>'dir',Agent:()=>'plan',Active:()=>true,
+    Composer:{Model:()=>({providerId:state.provider||'openai',modelId:state.model||'gpt-6.3-astra',variant:state.variant||'high'}),Directory:()=>'dir',Agent:()=>'plan',Active:()=>true,
       IsEmpty:()=>!state.image&&!state.text,Text:()=>state.text||'',SetText:s=>state.text=s,
       Submitted:{Connect:f=>state.submitted=f},
       SetSelection:(a,b)=>{assert.equal(a,b);assert.equal(a,(state.text||'').length)},
       InsertText:s=>state.text=(state.text||'')+s,Focus(){}},
     Process:{RunAsync:async spec=>{
+      assert.equal(spec.env.ASTRA_EXPECTED,state.text)
+      state.onSubmit?.()
       if(state.reject)return {ok:false,code:2}
       state.submits=(state.submits||0)+1
       state.delivered={text:state.text,image:state.image}
@@ -43,7 +45,18 @@ function setup({deny=false,reason='',missing=false}={}) {
       return {ok:true,stdout:'sent'}
     }},
     Toast:{Error:(m,detail)=>errors.push(detail||m),Info:m=>errors.push(m)},
-    Server:{IsLocal:()=>true,RpcAsync:async(_,method,input)=>{
+    Server:{IsLocal:()=>true,RpcAsync:async(_,method,input,options)=>{
+      if(method==='route'){
+        state.routeInput=input
+        state.routeCalls=(state.routeCalls||0)+1
+        state.onRoute?.()
+        return {ok:true,json:{output:{reason,format:state.format||'audio'}}}
+      }
+      if(method==='local'){
+        state.local={input,options}
+        await state.onLocal?.()
+        return {ok:true,json:{output:{text:'распознано',reason:''}}}
+      }
       if(method==='chunk'){
         if(!input.id)state.parts=[]
         assert.equal(input.id,state.parts.length?'test-id':'')
@@ -186,6 +199,107 @@ function newChat(){
   }
   return {...test,press,render}
 }
+test('format cycles independently on Astra and sends the persisted choice to route',async()=>{
+  const {click,buttons,state}=setup()
+  const label=()=>buttons.format.show(state).label
+  assert.equal(label(),'Формат: авто')
+  await click('format')
+  assert.equal(label(),'Голос')
+  await click('mode')
+  assert.equal(label(),'Голос')
+  await click('format')
+  assert.equal(label(),'Текст')
+  assert.equal(state.prefs.format,'text')
+  assert.equal(state.routeCalls,undefined)
+  await click('mic')
+  assert.equal(state.routeInput.mode,'text')
+  assert.equal(state.routeInput.provider,'openai')
+  assert.equal(state.routeInput.model,'gpt-6.3-astra')
+  await click('cancel')
+  await click('format')
+  assert.equal(label(),'Формат: авто')
+})
+for(const draft of [false,true])test(`local text uses native submit with attachments: draft=${draft}`,async()=>{
+  const {click,press,state,sent}=draft?newChat():setup()
+  const run=press||click
+  state.model='gpt-6.3-terra'
+  state.format='text'
+  state.text='черновик'
+  state.image=true
+  state.wav=new Uint8Array(100000)
+  await run('mic');await run('mic');await run('play')
+  assert.equal(state.played,1)
+  assert.equal(state.local,undefined)
+  assert.equal(state.text,'черновик')
+  state.reject=true
+  await run('send')
+  assert.equal(state.local.input.audio,'upload:test-id')
+  assert.equal(state.local.options.timeout,120)
+  assert.equal(state.released,'test-id')
+  assert.equal(state.text,'черновик')
+  assert.equal(state.image,true)
+  await run('play');assert.equal(state.played,2)
+  state.reject=false
+  await run('send')
+  assert.equal(state.submits,1)
+  assert.deepEqual(state.delivered,{text:'черновик\nраспознано',image:true})
+  assert.equal(state.created.length+sent.length,0)
+})
+test('text auto submits once without creating a session; cancel leaves draft untouched',async()=>{
+  const {press,state}=newChat()
+  state.format='text'
+  state.text='черновик'
+  state.image=true
+  await press('mode')
+  await press('mic');await press('cancel')
+  assert.equal(state.local,undefined)
+  assert.equal(state.text,'черновик');assert.equal(state.image,true)
+  await press('mic');await press('mic')
+  assert.ok(state.local)
+  assert.equal(state.delivered.text,'черновик\nраспознано')
+  assert.equal(state.submits,1)
+  assert.equal(state.created.length,0)
+})
+test('cancelling an in-flight local transcription never changes the draft',async()=>{
+  const {click,state}=setup()
+  state.format='text'
+  state.text='черновик'
+  state.image=true
+  let finish
+  state.onLocal=()=>new Promise(resolve=>{finish=resolve})
+  await click('mic');await click('mic')
+  const sending=click('send')
+  await click('cancel')
+  finish()
+  await sending
+  assert.equal(state.text,'черновик')
+  assert.equal(state.image,true)
+  assert.equal(state.submits,undefined)
+})
+test('an edit during refused native submission is preserved without re-inserting text',async()=>{
+  const {click,state}=setup()
+  state.format='text'
+  state.text='черновик'
+  state.image=true
+  state.reject=true
+  state.onSubmit=()=>{state.text+=' и правка'}
+  await click('mic');await click('mic');await click('send')
+  await click('send')
+  assert.equal(state.text,'черновик\nраспознано и правка')
+  assert.equal(state.image,true)
+  assert.equal(state.submits,undefined)
+})
+for(const hook of ['onRoute','onLocal'])test(`model change at ${hook} blocks the original operation`,async()=>{
+  const {click,state,sent}=setup()
+  state.format='text'
+  state[hook]=()=>{state.variant='low'}
+  await click('mic')
+  if(hook==='onRoute')assert.equal(state.opened,0)
+  else{await click('mic');await click('send');assert.ok(state.local)}
+  assert.equal(state.submits,undefined)
+  assert.equal(state.text,undefined)
+  assert.equal(sent.length,0)
+})
 test('first prompt can be a recording; keep agent, folder and variant',async()=>{
   const {press,state,sent}=newChat()
   await press('mic');await press('mic')
