@@ -10,6 +10,7 @@ use axum::Router;
 use serde::Deserialize;
 use serde_json::json;
 use std::convert::Infallible;
+use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -100,13 +101,21 @@ pub fn write_endpoint(path: &Path, port: u16, token: &str) -> std::io::Result<()
         std::fs::create_dir_all(parent)?;
     }
     let value = json!({ "port": port, "token": token });
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec(&value).unwrap_or_default())?;
-    std::fs::rename(&tmp, path)
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+    let bytes = serde_json::to_vec(&value)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    file.write_all(&bytes)
 }
 
-pub fn remove_endpoint(path: &Path) {
-    let _ = std::fs::remove_file(path);
+pub fn remove_endpoint(path: &Path, token: &str) {
+    let owned = std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|value| value["token"].as_str().map(str::to_owned))
+        .is_some_and(|existing| existing == token);
+    if owned {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 fn err(status: StatusCode, code: &str, message: &str) -> Response {

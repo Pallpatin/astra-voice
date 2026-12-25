@@ -155,6 +155,14 @@ fn capabilities_and_full_dictation_flow() {
         .call()
         .unwrap();
     assert_eq!(cancelled.status(), 204);
+    let (status, code) = error_code(
+        ureq::post(&format!("{base}/dictations/{id2}/cancel"))
+            .set("Authorization", &format!("Bearer {token}"))
+            .set("x-hex-dictation-token", &owner2)
+            .call()
+            .unwrap_err(),
+    );
+    assert_eq!((status, code.as_str()), (404, "dictation-not-found"));
 }
 
 #[test]
@@ -213,7 +221,22 @@ fn endpoint_file_roundtrip() {
     let value: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
     assert_eq!(value["port"], 4567);
     assert_eq!(value["token"], "tok");
-    api::remove_endpoint(&file);
+    api::remove_endpoint(&file, "tok");
     assert!(!file.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn endpoint_write_refuses_to_replace_an_existing_endpoint() {
+    let dir = std::env::temp_dir().join(format!("ovi-endpoint-test-{}", uuid::Uuid::new_v4().simple()));
+    let file = dir.join("local-api.json");
+    std::fs::create_dir_all(&dir).unwrap();
+    let foreign = r#"{"port":1234,"token":"other-process"}"#;
+    std::fs::write(&file, foreign).unwrap();
+
+    assert!(api::write_endpoint(&file, 4567, "tok").is_err());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), foreign);
+    api::remove_endpoint(&file, "tok");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), foreign);
     let _ = std::fs::remove_dir_all(&dir);
 }
