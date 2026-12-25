@@ -84,6 +84,12 @@ function setup({deny=false,reason='',missing=false}={}) {
       if(method==='archive')state.archives.push(input)
       return {ok:true,json:{output:{reason:method==='confirm'&&(missing||state.confirmFails)?'missing':reason,text:input.transcript||'clip'}}}
     },RequestAsync:async(...args)=>{
+      if(args[1].endsWith('/model')){
+        assert.equal(args[0],'POST')
+        if(state.rejectModel)return {ok:false}
+        state.sessionModel=args[2].model
+        return {ok:true,status:204}
+      }
       if(args[1]==='/api/session'){
         state.created.push(args[2])
         if(state.creating)await new Promise(r=>state.createdResolve=r)
@@ -358,6 +364,28 @@ test('review plays locally and sends only on confirmation',async()=>{
   assert.equal(sent[0][2].text,'Привет, Astra!')
   assert.equal(state.archives.length,0)
 })
+test('switch from Sol to Astra synchronizes the session before transcription and voice-only retry',async()=>{
+  const {click,state,sent}=setup()
+  state.sessionModel={providerID:'openai',id:'gpt-6.2-sol'}
+  state.offline=true
+  await click('mic');await click('mic');await click('send')
+  assert.equal(state.sessionModel.id,'gpt-6.3-astra')
+  assert.equal(state.sessionModel.variant,'high')
+  assert.equal(state.requests.length,1)
+  state.sessionModel={providerID:'openai',id:'gpt-6.2-sol'}
+  await click('voiceOnly')
+  assert.equal(state.sessionModel.id,'gpt-6.3-astra')
+  assert.equal(sent.length,1)
+})
+test('failed model selection keeps the recording and never posts a label to Sol',async()=>{
+  const {click,state,sent}=setup()
+  state.rejectModel=true
+  await click('mic');await click('mic');await click('send')
+  assert.equal(state.requests.length,0)
+  assert.equal(sent.length,0)
+  await click('play')
+  assert.equal(state.played,1)
+})
 test('transcription failure keeps the WAV and offers audio only',async()=>{
   const {click,state,sent}=setup()
   state.offline=true
@@ -371,6 +399,7 @@ test('navigation while transcribing prevents a post',async()=>{
   state.wait=true
   await click('mic');await click('mic')
   const sending=click('send')
+  await new Promise(resolve=>setImmediate(resolve))
   state.sessionId='ses_b';state.changed(state);state.resume()
   await sending;assert.equal(sent.length,0)
 })
@@ -379,6 +408,7 @@ test('enabling archive during transcription cannot save this recording',async()=
   state.wait=true
   await click('mic');await click('mic')
   const sending=click('send')
+  await new Promise(resolve=>setImmediate(resolve))
   state.prefs.archive=true;state.resume()
   await sending
   assert.equal(sent.length,1)

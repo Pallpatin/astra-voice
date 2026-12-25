@@ -305,6 +305,21 @@ export default plugin.defineWindow(ctx=>{
         }
         if(!valid()) throw Error("Вкладка, агент или модель изменились.")
       }
+      // Direct generate/prompt use the persisted session model. The composer
+      // can already show Astra while the last submitted model is still Sol.
+      if(!draft){
+        try{
+          const target={providerID:provider,id:model,...(variant?{variant}:{})}
+          const selected=await server.RequestAsync("POST",`/api/session/${session}/model`,{model:target},{directory})
+          if(token!==generation)return
+          if(!selected.ok || !valid())throw Error()
+        }catch{
+          if(token!==generation)return
+          set("review")
+          toast.Error("Astra Voice","Не удалось выбрать Astra для этого чата. Проверьте модель и повторите отправку.")
+          return
+        }
+      }
       let transcript=""
       if(transcribe.Get() && !voiceOnly){
         set("transcribing")
