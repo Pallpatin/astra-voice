@@ -1,4 +1,5 @@
 import plugin from "@opencode/plugin"
+import ui from "@opencode/ui"
 
 function encode(bytes:Uint8Array) {
   const alphabet="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
@@ -20,7 +21,61 @@ export default plugin.defineWindow(ctx=>{
   const server=ctx.GetService("Server")
   const toast=ctx.GetService("Toast")
   const auto=ctx.GetService("Store").Value("automatic",false)
+  const transcribe=ctx.GetService("Store").Value("transcribe",true)
+  const save=ctx.GetService("Store").Value("archive",false)
+  const folder=ctx.GetService("Store").Value("folder","")
+  const days=ctx.GetService("Store").Value("retention","0")
+  const workspace=ctx.GetService("Workspace")
+  const system=ctx.GetService("System")
+  let transcriptFailed=false
   const changed=ctx.CreateSignal()
+  function archiveRoot(){return folder.Get()||app.PluginDataDir()}
+  async function cleanup(){
+    if(!save.Get() || days.Get()==="0" || !server.IsLocal()) return
+    try{
+      const res=await server.RpcAsync("astra-voice","prune",{folder:archiveRoot(),days:days.Get()},{timeout:30})
+      if(!res.ok || res.json?.output?.reason) toast.Error("Astra Voice","Не удалось очистить архив.")
+    }catch{toast.Error("Astra Voice","Не удалось проверить архив.")}
+  }
+  function scheduleCleanup(){
+    return task.delay(86400,()=>{void cleanup();cleanupTimer=scheduleCleanup()})
+  }
+  let cleanupTimer=scheduleCleanup()
+  const initialCleanup=task.delay(10,()=>{void cleanup()})
+  ctx.AddSettingsPage({
+    id:"astra-voice",title:"Astra Voice",description:"Голосовые сообщения и локальные записи",
+    render:view=>{
+      changed.Version()
+      function toggleRow(id:string,title:string,description:string,pref:StoreValue<boolean>){
+        return ui.settingsRow({id,title,description},ui.switch({
+          key:id,checked:pref.Get(),label:title,onChange:view.Handler(e=>{
+            pref.Set(e.checked??!pref.Get())
+            changed.Fire()
+            if(id==="archive") void cleanup()
+          })
+        }))
+      }
+      return ui.settingsList({key:"voice-settings"},[
+        toggleRow("automatic","Автоматическая отправка","Отправлять по нажатию «Стоп» без прослушивания.",auto),
+        toggleRow("transcribe","Отображать расшифровку","Дополнительный запрос к Astra. Текст останется в истории чата.",transcribe),
+        toggleRow("archive","Сохранять голосовые сообщения","Только отправленные WAV. Отключение не удалит старые файлы.",save),
+        ui.settingsRow({id:"folder",title:"Папка архива",description:`${archiveRoot()}/Astra Voice`},
+          ui.button({text:"Выбрать папку",onPress:view.Handler(async()=>{
+            const selected=await workspace.PickDirectoryAsync({title:"Где создать папку Astra Voice?"})
+            if(selected){folder.Set(selected);changed.Fire();void cleanup()}
+          })})),
+        ui.settingsRow({id:"retention",title:"Срок хранения",description:"Старые записи в выбранной папке удаляются при включённом архиве."},
+          ui.select({value:days.Get(),options:[{label:"Бессрочно",value:"0"},...["7","30","90"].map(value=>({value,label:`${value} дней`}))],
+            onChange:view.Handler(e=>{
+              if(e.value && ["0","7","30","90"].includes(e.value)){
+                days.Set(e.value);changed.Fire();void cleanup()
+              }
+            })})),
+        ui.settingsRow({id:"open",title:"Открыть архив",description:"Папка появится после первой сохранённой записи."},
+          ui.button({text:"Открыть",onPress:view.Handler(()=>system.Reveal(`${archiveRoot()}/Astra Voice`))}))
+      ])
+    }
+  })
   let phase="idle", session="", directory="", generation=0, since=0
   let capture:AudioCaptureHandle|null=null
   let clip:Uint8Array|undefined
@@ -41,6 +96,7 @@ export default plugin.defineWindow(ctx=>{
     capture=null
     stopPreview()
     clip=undefined
+    transcriptFailed=false
     session=""
     set("idle")
   }
@@ -54,27 +110,52 @@ export default plugin.defineWindow(ctx=>{
     toast.Error("Astra Voice",e instanceof Error?e.message:"Не удалось обработать запись.")
   }
   async function rpc(method:string,input:Record<string,string>){
-    const res=await server.RpcAsync("astra-voice",method,input,{directory,timeout:15})
+    const res=await server.RpcAsync("astra-voice",method,input,{directory,timeout:method==="transcribe"?100:15})
     const out=res.json?.output
     if(!res.ok || !out) throw Error("Сервер Astra Voice недоступен. Проверьте подключение плагина.")
     if(out.reason) throw Error(out.reason)
     return out
   }
-  async function send(){
+  async function send(voiceOnly=false){
     if(phase!=="review" || !clip) return
     const token=generation
     try {
       if(!valid()) throw Error("Чат или модель изменились.")
-      set("sending")
       stopPreview()
-      const {text}=await rpc("stage",{session,audio:encode(clip)})
+      const destination=save.Get()?archiveRoot():""
+      const data=encode(clip)
+      let transcript=""
+      if(transcribe.Get() && !voiceOnly){
+        set("transcribing")
+        try {
+          const result=await rpc("transcribe",{session,audio:data})
+          if(token!==generation) return
+          const value=result.text
+          if(typeof value!=="string" || !value.trim() || value.length>12000)
+            throw Error("Нет текста")
+          transcript=value.trim()
+        }catch(e){
+          if(token!==generation) return
+          transcriptFailed=true
+          set("review")
+          toast.Error("Не удалось расшифровать речь",`${e instanceof Error?e.message:"Ошибка связи"}. Повторите отправку или выберите «Только голос».`)
+          return
+        }
+      }
+      if(!valid()) throw Error("Чат или модель изменились.")
+      set("sending")
+      const {text}=await rpc("stage",{session,audio:data,transcript})
       if(token!==generation) return
       if(!valid() || !text) throw Error("Не удалось подтвердить сессию.")
-      const result=await server.RequestAsync("POST",`/api/session/${session}/prompt`,{text},{directory})
+      const result=await server.RequestAsync("POST",`/api/session/${session}/prompt`,{text,metadata:{astraVoice:true}},{directory})
       if(token!==generation) return
       if(!result.ok) throw Error("Не удалось подтвердить отправку. Проверьте чат.")
       await rpc("confirm",{session,text})
       if(token!==generation) return
+      if(destination && save.Get() && destination===archiveRoot() && valid()){
+        await rpc("archive",{session,audio:data,folder:destination,days:days.Get()})
+        if(token!==generation) return
+      }
       reset()
     } catch(e){if(token===generation) fail(e)}
   }
@@ -133,7 +214,7 @@ export default plugin.defineWindow(ctx=>{
     },run})
   }
   pill("mic",()=>phase==="recording"?`■ Стоп ${Math.floor((Date.now()-since)/1000)} с`:
-    phase==="idle"?"🎙 Astra":phase==="review"?"":phase==="sending"?"Отправка…":"Подготовка…",toggle)
+    phase==="idle"?"🎙 Astra":phase==="review"?"":phase==="transcribing"?"Расшифровка…":phase==="sending"?"Отправка…":"Подготовка…",toggle)
   pill("mode",()=>phase==="idle"?(auto.Get()?"Автоотправка":"С подтверждением"):"",()=>{
     if(phase==="idle"){auto.Set(!auto.Get());changed.Fire()}
   })
@@ -156,13 +237,14 @@ export default plugin.defineWindow(ctx=>{
       if(playing===preview){playing=null;changed.Fire()}
     }
   })
-  pill("send",()=>phase==="review"?"Отправить":"",send)
-  pill("cancel",()=>phase==="review"?"Удалить":phase==="recording"||phase==="opening"?"Отмена":"",reset)
+  pill("send",()=>phase==="review"?"Отправить":"",()=>send())
+  pill("voiceOnly",()=>phase==="review"&&transcriptFailed?"Только голос":"",()=>send(true))
+  pill("cancel",()=>phase==="review"?"Удалить":phase==="recording"||phase==="opening"||phase==="transcribing"?"Отмена":"",reset)
   app.RouteChanged.Connect(route=>{
     if(session && route.sessionId!==session){
       if(phase==="sending") fail(Error("Чат изменился. Проверьте отправку в исходном чате."))
       else fail(Error("Чат изменился. Запись отменена."))
     }
   })
-  ctx.Disposing.Connect(reset)
+  ctx.Disposing.Connect(()=>{task.cancel(initialCleanup);task.cancel(cleanupTimer);reset()})
 })
