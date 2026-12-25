@@ -1,6 +1,8 @@
 use clap::{CommandFactory, Parser, Subcommand};
 use std::sync::Arc;
 
+mod pcm_wav;
+
 #[derive(Parser)]
 #[command(
     name = "opencode-voice-input-core",
@@ -16,6 +18,8 @@ struct Cli {
 enum Command {
     /// Run the local dictation daemon; OpenCode Desktop finds it through %APPDATA%\hex\local-api.json
     Serve,
+    /// Transcribe a 16 kHz mono PCM16 WAV from stdin using local Russian TinyASR
+    Transcribe,
     /// Print the effective configuration and paths
     PrintConfig,
     /// Manage speech models
@@ -77,6 +81,17 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         return Ok(());
     };
     match command {
+        Command::Transcribe => {
+            use anyhow::Context;
+            use std::io::{self, Write};
+
+            let samples = pcm_wav::read_pcm_wav(io::stdin().lock()).context("reading WAV from stdin")?;
+            let paths = models::model_paths(&config::models_dir(), "en-ru-uk");
+            let engine = opencode_voice_input_core::engine::tiny::TinyAsrEngine::new(&paths, "ru")?;
+            let text = engine.transcribe(&samples);
+            io::stdout().lock().write_all(text.as_bytes())?;
+            Ok(())
+        }
         Command::Serve => {
             let cfg = config::load_or_create()?;
             let engine = build_engine(&cfg)?;
@@ -98,7 +113,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                         let _ = tokio::signal::ctrl_c().await;
                     })
                     .await;
-                api::remove_endpoint(&endpoint);
+                api::remove_endpoint(&endpoint, &token);
                 served?;
                 Ok::<(), anyhow::Error>(())
             })

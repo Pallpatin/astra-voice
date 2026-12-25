@@ -46,6 +46,23 @@ impl TinyAsrEngine {
             chunk_samples,
         })
     }
+
+    /// Transcribe in-memory mono audio sampled at 16 kHz.
+    pub fn transcribe(&self, samples: &[f32]) -> String {
+        let _serial = self.serial.lock().unwrap_or_else(|e| e.into_inner());
+        let options = Options {
+            start_lang: self.language.clone(),
+            ..Options::default()
+        };
+        let mut session = Session::new(&self.models.0, &[self.language.as_str()], options);
+        let mut committed = Vec::new();
+        let mut tentative = String::new();
+        for chunk in samples.chunks(self.chunk_samples) {
+            apply_events(session.push(chunk), &mut committed, &mut tentative);
+        }
+        apply_events(session.finish(), &mut committed, &mut tentative);
+        join_words(&committed)
+    }
 }
 
 impl Engine for TinyAsrEngine {
