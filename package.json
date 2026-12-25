@@ -1,0 +1,8 @@
+{
+  "name":"astra-voice",
+  "version":"0.2.1",
+  "private":true,
+  "type":"module",
+  "exports":{".":"./server.mjs","./rpc":"./rpc.mjs","./gui-experimental":"./gui/plugin.toml"},
+  "scripts":{"test":"node --test test/*.test.mjs"}
+}

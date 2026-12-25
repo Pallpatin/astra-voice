@@ -1,0 +1,356 @@
+import {test} from 'node:test'
+import assert from 'node:assert/strict'
+import {readFileSync} from 'node:fs'
+import {stripTypeScriptTypes} from 'node:module'
+import {runInNewContext} from 'node:vm'
+
+function setup({deny=false,reason='',missing=false}={}) {
+  const sent=[],errors=[],buttons={},state={sessionId:'ses_a',opened:0,played:0}
+  const bytes=new Uint8Array(100).fill(123)
+  const prefs=state.prefs={}
+  state.requests=[]
+  state.archives=[]
+  state.created=[]
+  state.tab='draft-1'
+  const services={
+    Tabs:{Changed:{Connect:f=>state.tabChanged=f},List:()=>[{kind:'draft',id:state.tab,active:true,server:'local'}],
+      Open:spec=>{state.openedTab=spec;return 'tab-2'}},
+    Workspace:{PickDirectoryAsync:async()=>state.choose},
+    App:{PluginDataDir:()=>'D:/plugin',Route:()=>state,RouteChanged:{Connect:f=>state.changed=f}},
+    Store:{Value:(key,value)=>({Get:()=>prefs[key]??value,Set:v=>prefs[key]=v})},
+    Audio:{Stop(){state.finish?.(false)},PlayBytesAsync:async()=>{
+      state.played++
+      if(state.failure) throw Error('device unavailable')
+      if(state.rejected) return false
+      if(state.slow) return new Promise(resolve=>state.finish=resolve)
+      return true
+    },StartCaptureAsync:async options=>{
+      state.max=options.maxSeconds
+      state.opened++
+      return deny?null:{Cancel(){},Recording:()=>!state.ended,StopAsync:async()=>state.wav||bytes}
+    }},
+    Composer:{Model:()=>({providerId:'openai',modelId:'gpt-6.3-astra',variant:'high'}),Directory:()=>'dir',Agent:()=>'plan',Active:()=>true,
+      IsEmpty:()=>!state.image&&!state.text,Text:()=>state.text||'',SetText:s=>state.text=s,
+      Submitted:{Connect:f=>state.submitted=f},
+      SetSelection:(a,b)=>{assert.equal(a,b);assert.equal(a,(state.text||'').length)},
+      InsertText:s=>state.text=(state.text||'')+s,Focus(){}},
+    Process:{RunAsync:async spec=>{
+      if(state.reject)return {ok:false,code:2}
+      state.submits=(state.submits||0)+1
+      state.delivered={text:state.text,image:state.image}
+      state.text='';state.image=false
+      state.submitted({sessionId:state.sessionId,directory:'dir'})
+      return {ok:true,stdout:'sent'}
+    }},
+    Toast:{Error:(m,detail)=>errors.push(detail||m),Info:m=>errors.push(m)},
+    Server:{IsLocal:()=>true,RpcAsync:async(_,method,input)=>{
+      if(method==='chunk'){
+        if(!input.id)state.parts=[]
+        assert.equal(input.id,state.parts.length?'test-id':'')
+        assert.equal(input.index,String(state.parts.length))
+        assert.ok(input.data.length<=30000)
+        if(state.interrupt && state.parts.length===1)return {ok:false}
+        state.parts.push(input.data)
+        state.onPart?.()
+        return {ok:true,json:{output:{id:'test-id',reason:''}}}
+      }
+      if(method==='release')state.released=input.id
+      if(method==='prepare'){
+        state.prepared=input
+        return {ok:true,json:{output:{tag:'🎙'+'\ufe00'.repeat(64)}}}
+      }
+      if(method==='transcribe'){
+        state.requests.push(input)
+        if(state.wait)await new Promise(r=>state.resume=r)
+        return {ok:!state.offline,json:{output:{text:'Привет, Astra!'}}}
+      }
+      if(method==='stage'){
+        if(state.stageFails)return {ok:false}
+        assert.equal(input.audio,state.wav?'upload:test-id':Buffer.from(bytes).toString('base64'))
+      }
+      if(method==='archive')state.archives.push(input)
+      return {ok:true,json:{output:{reason:method==='confirm'&&(missing||state.confirmFails)?'missing':reason,text:input.transcript||'clip'}}}
+    },RequestAsync:async(...args)=>{
+      if(args[1]==='/api/session'){
+        state.created.push(args[2])
+        if(state.creating)await new Promise(r=>state.createdResolve=r)
+        return {ok:!state.createFails,json:{data:{id:'ses_new'}}}
+      }
+      sent.push(args);return {ok:true}
+    }}
+  }
+  const ctx={GetService:k=>services[k],CreateSignal:()=>({Fire(){},Version(){}}),AddSlot:p=>state.slot=p,
+    AddSettingsPage:p=>state.page=p,AddComposerPill:p=>buttons[p.id]=p,Disposing:{Connect(){}}}
+  const src=readFileSync(new URL('../gui/init.ts',import.meta.url),'utf8')
+  runInNewContext(stripTypeScriptTypes(src.replace(/^import .*$/gm,'').replace('export default ','')),
+    {plugin:{defineWindow:f=>f(ctx)},Date:{now:()=>state.time||0},task:{wait:async()=>{},delay(s,f){if(s===0.5)state.tick=f},cancel(){}},ui:new Proxy({},{get:()=>((props,children)=>({...props,children}))})})
+  const click=k=>buttons[k].run(state)
+  return {click,sent,errors,state,buttons}
+}
+for(const image of [false,true])test(`120s WAV sent in bounded chunks, image=${image}`,async()=>{
+  const {state,click,sent}=setup()
+  state.wav=Uint8Array.from({length:3840044},(_,i)=>i%251)
+  state.image=image
+  await click('mic');await click('mic');await click('send')
+  assert.equal(state.parts?.length,171)
+  assert.ok(Buffer.from(state.parts.join(''),'base64').equals(state.wav))
+  assert.equal((image?state.prepared:state.requests[0]).audio,'upload:test-id')
+  assert.equal(image?state.submits:sent.length,1)
+  assert.equal(state.released,'test-id')
+})
+test('interrupted transfer retains playable WAV and allows retry',async()=>{
+  const {state,click,sent}=setup()
+  state.wav=new Uint8Array(100000)
+  state.interrupt=true
+  await click('mode');await click('mic');await click('mic')
+  assert.equal(state.released,'test-id')
+  assert.equal(sent.length,0)
+  await click('play');assert.equal(state.played,1)
+  state.interrupt=false
+  await click('send');assert.equal(sent.length,1)
+})
+test('cancel during transfer releases the buffer and never posts',async()=>{
+  const {state,click,sent}=setup()
+  state.wav=new Uint8Array(100000)
+  state.onPart=()=>click('cancel')
+  await click('mode');await click('mic');await click('mic')
+  assert.equal(state.parts?.length,1)
+  assert.equal(state.released,'test-id')
+  assert.equal(sent.length,0)
+})
+test('a failed stage after upload keeps the recording available for review',async()=>{
+  const {state,click,sent}=setup()
+  state.wav=new Uint8Array(100000)
+  state.stageFails=true
+  await click('mode');await click('mic');await click('mic')
+  assert.equal(sent.length,0)
+  await click('play')
+  assert.equal(state.played,1)
+  state.stageFails=false
+  await click('send')
+  assert.equal(sent.length,1)
+})
+test('capture continues after 45s and requires review at 120s',async()=>{
+  const {state,click,buttons,sent}=setup()
+  await click('mode');await click('mic')
+  assert.equal(state.max,120)
+  state.time=119000;state.tick()
+  assert.match(buttons.mic.show(state).label,/Стоп/)
+  state.time=120000;state.tick()
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(buttons.send.show(state).label,'Отправить')
+  assert.equal(sent.length,0)
+})
+for(const draft of [false,true])test(`paste during recording keeps capture and uses native submit: draft=${draft}`,async()=>{
+  const {click,press,state,sent}=draft?newChat():setup()
+  const run=press||click
+  await run('mode')
+  await run('mic')
+  state.image=true
+  state.text=draft?'Подпись':''
+  state.tick()
+  assert.equal(state.prepared,undefined)
+  await run('mic')
+  assert.equal(state.prepared.session,draft?'':'ses_a')
+  assert.equal(state.prepared.transcribe,'yes')
+  assert.equal(state.submits,1)
+  assert.equal(state.delivered.text.replace(/[\ufe00-\ufe0f]/g,''),(draft?'Подпись\n':'')+'🎙')
+  assert.equal(state.created.length+sent.length,0)
+  assert.equal(state.delivered.image,true)
+})
+test('review does not submit until confirmed, cancellation and rejected submit preserve draft',async()=>{
+  const {state,click}=setup()
+  state.text='Подпись';state.image=true
+  await click('mic');await click('mic')
+  assert.equal(state.prepared,undefined)
+  await click('cancel')
+  assert.equal(state.text,'Подпись');assert.equal(state.image,true)
+  await click('mic');await click('mic')
+  state.reject=true
+  await click('send')
+  assert.equal(state.text,'Подпись');assert.equal(state.image,true)
+  state.reject=false
+  await click('send')
+  assert.equal(state.submits,1)
+})
+function newChat(){
+  const test=setup()
+  const {state}=test
+  state.sessionId=undefined
+  const render=()=>state.slot?.at==='new-session.composer.after'?
+    state.slot.render({Handler:f=>f},{directory:'dir',server:'local'}):null
+  const press=key=>{
+    const control=render()?.children.find(x=>x.key===key)
+    assert.ok(control,`Missing ${key} in new chat`)
+    return control.onPress()
+  }
+  return {...test,press,render}
+}
+test('first prompt can be a recording; keep agent, folder and variant',async()=>{
+  const {press,state,sent}=newChat()
+  await press('mic');await press('mic')
+  assert.equal(state.created.length,0)
+  await press('send')
+  assert.equal(state.created.length,1)
+  assert.equal(state.created[0].agent,'plan')
+  assert.equal(state.created[0].location.directory,'dir')
+  assert.equal(state.created[0].model.variant,'high')
+  assert.equal(state.requests[0].session,'ses_new')
+  assert.equal(sent[0][1],'/api/session/ses_new/prompt')
+  assert.equal(state.openedTab.sessionId,'ses_new')
+})
+test('cancel in a draft creates no chat, auto mode creates just one',async()=>{
+  const {press,state,sent}=newChat()
+  await press('mic');await press('cancel')
+  assert.equal(state.created.length,0)
+  await press('mode');await press('mic');await press('mic')
+  assert.equal(state.created.length,1);assert.equal(sent.length,1)
+})
+test('open the new chat even when audio confirmation fails',async()=>{
+  const {press,state,errors}=newChat()
+  state.confirmFails=true
+  await press('mic');await press('mic');await press('send')
+  assert.equal(state.openedTab.sessionId,'ses_new')
+  assert.deepEqual(errors,['missing'])
+})
+test('switch between drafts in same directory during create cannot send',async()=>{
+  const {press,state,sent}=newChat()
+  state.creating=true
+  await press('mic');await press('mic')
+  const sending=press('send')
+  state.tab='draft-2';state.changed(state);state.createdResolve()
+  await sending
+  assert.equal(sent.length,0);assert.equal(state.requests.length,0)
+})
+test('draft keeps recording on failed creation and reuses session on transcript retry',async()=>{
+  const {press,state,sent}=newChat()
+  state.createFails=true
+  await press('mic');await press('mic');await press('send')
+  assert.equal(sent.length,0)
+  state.createFails=false;state.offline=true
+  await press('send');await press('voiceOnly')
+  assert.equal(state.created.length,2)
+  assert.equal(sent.length,1)
+})
+test('review plays locally and sends only on confirmation',async()=>{
+  const {click,sent,state}=setup()
+  await click('mic');await click('mic');await click('play')
+  assert.equal(state.played,1);assert.equal(sent.length,0)
+  assert.equal(state.requests.length,0)
+  await click('send');assert.equal(sent.length,1)
+  assert.equal(sent[0][1],'/api/session/ses_a/prompt')
+  assert.equal(state.requests[0].session,'ses_a')
+  assert.equal(state.requests[0].audio,Buffer.alloc(100,123).toString('base64'))
+  assert.equal(sent[0][2].text,'Привет, Astra!')
+  assert.equal(state.archives.length,0)
+})
+test('transcription failure keeps the WAV and offers audio only',async()=>{
+  const {click,state,sent}=setup()
+  state.offline=true
+  await click('mic');await click('mic');await click('send')
+  assert.equal(sent.length,0)
+  await click('voiceOnly');assert.equal(sent.length,1)
+  assert.equal(state.requests.length,1)
+})
+test('navigation while transcribing prevents a post',async()=>{
+  const {click,state,sent}=setup()
+  state.wait=true
+  await click('mic');await click('mic')
+  const sending=click('send')
+  state.sessionId='ses_b';state.changed(state);state.resume()
+  await sending;assert.equal(sent.length,0)
+})
+test('enabling archive during transcription cannot save this recording',async()=>{
+  const {click,state,sent}=setup()
+  state.wait=true
+  await click('mic');await click('mic')
+  const sending=click('send')
+  state.prefs.archive=true;state.resume()
+  await sending
+  assert.equal(sent.length,1)
+  assert.equal(state.archives.length,0)
+})
+test('disabled transcript sends audio without a second request',async()=>{
+  const {click,state,sent}=setup()
+  state.prefs.transcribe=false
+  await click('mic');await click('mic');await click('send')
+  assert.equal(state.requests.length,0);assert.equal(sent.length,1)
+})
+test('settings opt in, folder picker and retention',async()=>{
+  const {state,click}=setup()
+  const render=()=>state.page.render({Handler:f=>f},{}).children
+  const control=id=>render().find(x=>x.id===id).children
+  assert.equal(control('archive').checked,false)
+  assert.equal(control('transcribe').checked,true)
+  control('transcribe').onChange({checked:false})
+  state.choose='D:/my recordings'
+  await control('folder').onPress()
+  control('archive').onChange({checked:true})
+  control('retention').onChange({value:'30'})
+  await click('mic');await click('mic');await click('send')
+  assert.equal(state.requests.length,0)
+  assert.equal(state.archives.length,1)
+  assert.equal(state.archives[0].folder,state.choose)
+  assert.equal(state.archives[0].days,'30')
+})
+test('missing confirmation or cancellation never archives',async()=>{
+  const {state,click}=setup({missing:true})
+  Object.assign(state.prefs,{archive:true,folder:'D:/records'})
+  await click('mic');await click('mic');await click('cancel')
+  await click('mic');await click('mic');await click('send')
+  assert.equal(state.archives.length,0)
+})
+for(const action of ['send','cancel','play']){
+  test(`intentional ${action} during playback is not an error`,async()=>{
+    const {click,errors,state}=setup()
+    state.slow=true
+    await click('mic');await click('mic')
+    const playback=click('play')
+    const stop=click(action)
+    if(action==='play' && state.played>1) assert.fail('duplicate playback')
+    await Promise.all([playback,stop])
+    assert.deepEqual(errors,[])
+  })
+}
+test('real player failures allow retry and keep the recording',async()=>{
+  const {click,errors,state,sent}=setup()
+  await click('mic');await click('mic')
+  state.failure=true;await click('play')
+  assert.match(errors[0],/device unavailable/)
+  state.failure=false;state.rejected=true;await click('play')
+  assert.equal(errors.length,2)
+  state.rejected=false;await click('play')
+  assert.equal(errors.length,2);assert.equal(sent.length,0)
+  await click('send');assert.equal(sent.length,1)
+})
+test('auto mode stops once',async()=>{
+  const {click,sent}=setup()
+  await click('mode');await click('mic');await Promise.all([click('mic'),click('mic')])
+  assert.equal(sent.length,1)
+})
+test('denial and incompatible transport',async()=>{
+  for(const opts of [{deny:true},{reason:'blocked'}]){
+    const {click,sent,state,errors}=setup(opts)
+    await click('mic');await click('mic')
+    assert.equal(sent.length,0);assert.equal(errors.length,2)
+    assert.equal(state.opened,opts.deny?2:0)
+  }
+})
+test('cancel and navigation discard clip',async()=>{
+  const {click,sent,state,errors}=setup()
+  await click('mic');await click('cancel');await click('send')
+  await click('mic');await click('mic');state.sessionId='ses_b';state.changed(state)
+  await click('send');assert.equal(sent.length,0)
+  assert.equal(errors.length,1)
+})
+test('limit reached before manual stop requires review',async()=>{
+  const {click,sent,state}=setup()
+  await click('mode');await click('mic');state.ended=true
+  await click('mic');assert.equal(sent.length,0)
+  await click('send');assert.equal(sent.length,1)
+})
+test('warn about missing audio despite accepted prompt',async()=>{
+  const {click,errors}=setup({missing:true})
+  await click('mode');await click('mic');await click('mic')
+  assert.equal(errors.length,1)
+})

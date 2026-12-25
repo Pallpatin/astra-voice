@@ -1,0 +1,431 @@
+import plugin from "@opencode/plugin"
+import ui from "@opencode/ui"
+
+// Invoke only the native Send button belonging to the focused, unchanged editor.
+// No coordinates, foreground switching, clipboard access or simulated keystrokes.
+const submitScript=String.raw`
+$ErrorActionPreference='Stop'
+Add-Type -AssemblyName UIAutomationClient
+$editor=[System.Windows.Automation.AutomationElement]::FocusedElement
+$expected=$env:ASTRA_EXPECTED
+if(!$expected -or !$editor -or (Get-Process -Id $editor.Current.ProcessId).ProcessName -ne 'opencode-desktop'){exit 2}
+$pattern=$editor.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+if(!$pattern.Current.Value.Equals($expected,[StringComparison]::Ordinal)){exit 2}
+$node=$editor
+$walker=[System.Windows.Automation.TreeWalker]::ControlViewWalker
+$buttons=New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::Button)
+for($i=0;$i -lt 12;$i++){
+  $node=$walker.GetParent($node)
+  if(!$node -or $node.Current.ProcessId -ne $editor.Current.ProcessId){exit 2}
+  if($node.Current.Name -notin @('Промпт','Prompt')){continue}
+  $send=@($node.FindAll([System.Windows.Automation.TreeScope]::Descendants,$buttons) | Where-Object {
+    $_.Current.Name -in @('Отправить','Отправить сообщение','Send','Send message') -and $_.Current.IsEnabled -and !$_.Current.IsOffscreen
+  })
+  if($send.Count -ne 1){continue}
+  $action=$send[0].GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+  if(!$editor.Current.HasKeyboardFocus -or !$pattern.Current.Value.Equals($expected,[StringComparison]::Ordinal)){exit 2}
+  $action.Invoke()
+  exit 0
+}
+exit 2`
+
+function encode(bytes:Uint8Array) {
+  const alphabet="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+  const chunks:string[]=[]
+  let buf=""
+  for(let i=0;i<bytes.length;i+=3){
+    const n=(bytes[i]<<16)|((bytes[i+1]||0)<<8)|(bytes[i+2]||0)
+    buf+=alphabet[n>>>18]+alphabet[(n>>>12)&63]+
+      (i+1<bytes.length?alphabet[(n>>>6)&63]:"=")+(i+2<bytes.length?alphabet[n&63]:"=")
+    if(buf.length>=8192){chunks.push(buf);buf=""}
+  }
+  return chunks.join("")+buf
+}
+
+export default plugin.defineWindow(ctx=>{
+  const app=ctx.GetService("App")
+  const audio=ctx.GetService("Audio")
+  const composer=ctx.GetService("Composer")
+  const tabs=ctx.GetService("Tabs")
+  const server=ctx.GetService("Server")
+  const toast=ctx.GetService("Toast")
+  const auto=ctx.GetService("Store").Value("automatic",false)
+  const transcribe=ctx.GetService("Store").Value("transcribe",true)
+  const save=ctx.GetService("Store").Value("archive",false)
+  const folder=ctx.GetService("Store").Value("folder","")
+  const days=ctx.GetService("Store").Value("retention","0")
+  const workspace=ctx.GetService("Workspace")
+  const system=ctx.GetService("System")
+  let transcriptFailed=false
+  const changed=ctx.CreateSignal()
+  function archiveRoot(){return folder.Get()||app.PluginDataDir()}
+  async function cleanup(){
+    if(!save.Get() || days.Get()==="0" || !server.IsLocal()) return
+    try{
+      const res=await server.RpcAsync("astra-voice","prune",{folder:archiveRoot(),days:days.Get()},{timeout:30})
+      if(!res.ok || res.json?.output?.reason) toast.Error("Astra Voice","Не удалось очистить архив.")
+    }catch{toast.Error("Astra Voice","Не удалось проверить архив.")}
+  }
+  function scheduleCleanup(){
+    return task.delay(86400,()=>{void cleanup();cleanupTimer=scheduleCleanup()})
+  }
+  let cleanupTimer=scheduleCleanup()
+  const initialCleanup=task.delay(10,()=>{void cleanup()})
+  ctx.AddSettingsPage({
+    id:"astra-voice",title:"Astra Voice",description:"Голосовые сообщения и локальные записи",
+    render:view=>{
+      changed.Version()
+      function toggleRow(id:string,title:string,description:string,pref:StoreValue<boolean>){
+        return ui.settingsRow({id,title,description},ui.switch({
+          key:id,checked:pref.Get(),label:title,onChange:view.Handler(e=>{
+            pref.Set(e.checked??!pref.Get())
+            changed.Fire()
+            if(id==="archive") void cleanup()
+          })
+        }))
+      }
+      return ui.settingsList({key:"voice-settings"},[
+        toggleRow("automatic","Автоматическая отправка","Отправлять по нажатию «Стоп» без прослушивания.",auto),
+        toggleRow("transcribe","Отображать расшифровку","Дополнительный запрос к Astra. Текст останется в истории чата.",transcribe),
+        toggleRow("archive","Сохранять голосовые сообщения","Только отправленные WAV. Отключение не удалит старые файлы.",save),
+        ui.settingsRow({id:"folder",title:"Папка архива",description:`${archiveRoot()}/Astra Voice`},
+          ui.button({text:"Выбрать папку",onPress:view.Handler(async()=>{
+            const selected=await workspace.PickDirectoryAsync({title:"Где создать папку Astra Voice?"})
+            if(selected){folder.Set(selected);changed.Fire();void cleanup()}
+          })})),
+        ui.settingsRow({id:"retention",title:"Срок хранения",description:"Старые записи в выбранной папке удаляются при включённом архиве."},
+          ui.select({value:days.Get(),options:[{label:"Бессрочно",value:"0"},...["7","30","90"].map(value=>({value,label:`${value} дней`}))],
+            onChange:view.Handler(e=>{
+              if(e.value && ["0","7","30","90"].includes(e.value)){
+                days.Set(e.value);changed.Fire();void cleanup()
+              }
+            })})),
+        ui.settingsRow({id:"open",title:"Открыть архив",description:"Папка появится после первой сохранённой записи."},
+          ui.button({text:"Открыть",onPress:view.Handler(()=>system.Reveal(`${archiveRoot()}/Astra Voice`))}))
+      ])
+    }
+  })
+  const maxSeconds=120
+  let submitting=false
+  composer.Submitted.Connect(e=>{
+    if(submitting && (!e.sessionId || e.sessionId===session) && (!e.directory || e.directory===directory))reset()
+  })
+  const maxBytes=maxSeconds*32000
+  let phase="idle", session="", directory="", generation=0, since=0
+  let draft="", draftAgent:string|null=null, draftVariant:string|undefined
+  function activeDraft(){
+    return tabs.List().find(t=>t.active && t.kind==="draft")?.id
+  }
+  let capture:AudioCaptureHandle|null=null
+  let clip:Uint8Array|undefined
+  let timer:TaskHandle|undefined
+  let playing:object|null=null
+  function set(value:string){phase=value;changed.Fire()}
+  function stopPreview(){
+    if(!playing) return
+    playing=null
+    changed.Fire()
+    audio.Stop()
+  }
+  function reset(){
+    submitting=false
+    generation++
+    if(timer!==undefined) task.cancel(timer)
+    timer=undefined
+    capture?.Cancel()
+    capture=null
+    stopPreview()
+    clip=undefined
+    transcriptFailed=false
+    session=""
+    draft=""
+    set("idle")
+  }
+  function valid(){
+    const m=composer.Model()
+    const same=draft ? activeDraft()===draft && composer.Active() && !app.Route().sessionId &&
+      composer.Agent()===draftAgent && m?.variant===draftVariant : session && app.Route().sessionId===session
+    return same && server.IsLocal() &&
+      directory===composer.Directory() && m?.providerId==="openai" && m.modelId==="gpt-6.3-astra"
+  }
+  function fail(e:unknown){
+    reset()
+    toast.Error("Astra Voice",e instanceof Error?e.message:"Не удалось обработать запись.")
+  }
+  async function rpc(method:string,input:Record<string,string>){
+    const res=await server.RpcAsync("astra-voice",method,input,{directory,timeout:method==="transcribe"?100:15})
+    const out=res.json?.output
+    if(!res.ok || !out) throw Error("Сервер Astra Voice недоступен. Проверьте подключение плагина.")
+    if(out.reason) throw Error(out.reason)
+    return out
+  }
+  async function send(voiceOnly=false){
+    if(phase!=="review" || !clip) return
+    const token=generation
+    const origin=directory
+    let upload=""
+    try {
+      if(!valid()) throw Error("Чат или модель изменились.")
+      stopPreview()
+      const destination=save.Get()?archiveRoot():""
+      const hadDraft=!composer.IsEmpty()
+      const initialText=composer.Text()
+      // 30,000 Base64 characters per RPC. Only the last packet needs padding.
+      const packet=22500
+      const bytes=clip
+      let data:string
+      if(bytes.length<=packet)data=encode(bytes)
+      else{
+        set("uploading")
+        try{
+          for(let offset=0;offset<bytes.length;offset+=packet){
+            if(token!==generation)return
+            if(!valid())throw Error()
+            const part=encode(bytes.subarray(offset,offset+packet))
+            const res=await rpc("chunk",{id:upload,index:String(offset/packet),data:part})
+            if(!res.id || (upload && upload!==res.id))throw Error()
+            upload=res.id
+          }
+          if(token!==generation)return
+          if(!valid() || hadDraft!==!composer.IsEmpty() || initialText!==composer.Text())throw Error()
+          data="upload:"+upload
+        }catch{
+          if(token===generation){
+            set("review")
+            toast.Error("Astra Voice","Передача прервана или черновик изменился. Запись можно прослушать и отправить повторно.")
+          }
+          return
+        }
+      }
+      // Only Desktop can submit the composer's native files and notes.
+      if(!composer.IsEmpty()){
+        const text=composer.Text().replace(/\n?(?:\[Astra Voice · (?:[A-Za-z0-9_-]{43}|[a-f0-9]{16})\]|🎙[\ufe00-\ufe0f]{64})$/,'')
+        if(text!==composer.Text())composer.SetText(text)
+        set("sending")
+        let tag=""
+        try{
+          const result=await rpc("prepare",{session:draft?"":session,audio:data,
+            transcribe:transcribe.Get()&&!voiceOnly?"yes":"no",folder:destination,days:days.Get()})
+          tag=result.tag
+          if(!tag || token!==generation || !valid())throw Error()
+          if(composer.Text()!==text || composer.IsEmpty())throw Error()
+          if(composer.SetSelection(text.length,text.length)===false)throw Error()
+          composer.InsertText((text?"\n":"")+tag)
+          composer.Focus()
+          await task.wait()
+          const expected=text+(text?"\n":"")+tag
+          if(token!==generation || !valid() || composer.Text()!==expected)throw Error()
+          submitting=true
+          const action=await ctx.GetService("Process").RunAsync({
+            program:"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+            args:["-NoProfile","-NonInteractive","-WindowStyle","Hidden","-Command",submitScript],
+            env:{ASTRA_EXPECTED:expected},timeout:8
+          })
+          if(token!==generation)return
+          if(action.ok)await task.wait(0.35)
+          if(token!==generation)return
+          if(composer.IsEmpty()){reset();return}
+          throw Error()
+        }catch{
+          if(token!==generation)return
+          submitting=false
+          if(tag && valid()){
+            const current=composer.Text()
+            if(current.includes(tag))composer.SetText(current.replace("\n"+tag,"").replace(tag,""))
+            void server.RpcAsync("astra-voice","discard",{tag},{directory:origin}).catch(()=>{})
+          }
+          set("review")
+          toast.Error("Astra Voice","Не удалось отправить всё вместе. Проверьте вложения и повторите отправку записи.")
+        }
+        return
+      }
+      if(draft && !session){
+        set("creating")
+        try{
+          const model={providerID:"openai",id:"gpt-6.3-astra",...(draftVariant?{variant:draftVariant}:{})}
+          const result=await server.RequestAsync("POST","/api/session",{
+            location:{directory},model,...(draftAgent?{agent:draftAgent}:{})
+          },{server:"local",timeout:20})
+          if(token!==generation) return
+          const id=result.json?.data?.id
+          if(!result.ok || typeof id!=="string" || !id.startsWith("ses_")) throw Error()
+          session=id
+        }catch{
+          if(token!==generation) return
+          set("review")
+          toast.Error("Astra Voice","Не удалось создать чат. Запись сохранена в памяти, можно повторить отправку.")
+          return
+        }
+        if(!valid()) throw Error("Вкладка, агент или модель изменились.")
+      }
+      let transcript=""
+      if(transcribe.Get() && !voiceOnly){
+        set("transcribing")
+        try {
+          const result=await rpc("transcribe",{session,audio:data})
+          if(token!==generation) return
+          const value=result.text
+          if(typeof value!=="string" || !value.trim() || value.length>12000)
+            throw Error("Нет текста")
+          transcript=value.trim()
+        }catch(e){
+          if(token!==generation) return
+          transcriptFailed=true
+          set("review")
+          toast.Error("Не удалось расшифровать речь",`${e instanceof Error?e.message:"Ошибка связи"}. Повторите отправку или выберите «Только голос».`)
+          return
+        }
+      }
+      if(!valid()) throw Error("Чат или модель изменились.")
+      if(!composer.IsEmpty()){
+        set("review")
+        toast.Info("Черновик изменился","Нажмите «Отправить» ещё раз, чтобы добавить голос к черновику.")
+        return
+      }
+      set("sending")
+      let text:string
+      try{
+        text=(await rpc("stage",{session,audio:data,transcript})).text
+        if(!text)throw Error()
+      }catch{
+        if(token===generation){
+          set("review")
+          toast.Error("Astra Voice","Не удалось подготовить сообщение. Запись можно прослушать или отправить ещё раз.")
+        }
+        return
+      }
+      if(token!==generation) return
+      if(!valid()) throw Error("Не удалось подтвердить сессию.")
+      const result=await server.RequestAsync("POST",`/api/session/${session}/prompt`,{text,metadata:{astraVoice:true}},{directory})
+      if(token!==generation) return
+      if(!result.ok) throw Error("Не удалось подтвердить отправку. Проверьте чат.")
+      try{
+        await rpc("confirm",{session,text})
+        if(token!==generation) return
+        if(destination && save.Get() && destination===archiveRoot() && valid()){
+          await rpc("archive",{session,audio:data,folder:destination,days:days.Get()})
+        }
+      }catch(e){
+        if(token===generation) toast.Error("Astra Voice",e instanceof Error?e.message:"Проверьте отправку в чате.")
+      }
+      if(token!==generation) return
+      const sessionId=draft && valid()?session:""
+      reset()
+      if(sessionId && !tabs.Open({sessionId,server:"local",directory}))
+        toast.Error("Astra Voice","Откройте отправленное сообщение в списке чатов.")
+    } catch(e){if(token===generation) fail(e)}
+    finally{
+      if(upload)void server.RpcAsync("astra-voice","release",{id:upload},{directory:origin,timeout:10}).catch(()=>{})
+    }
+  }
+  async function stop(limit=false){
+    if(phase!=="recording" || !capture) return
+    const token=generation
+    set("stopping")
+    try {
+      limit=limit || !capture.Recording() || Date.now()-since>=maxSeconds*1000
+      const bytes=await capture.StopAsync()
+      if(token!==generation) return
+      capture=null
+      if(!valid() || bytes.length<=44) throw Error("Чат изменился или запись пустая.")
+      clip=bytes
+      set("review")
+      if(limit)toast.Info("Запись остановлена",bytes.length>=maxBytes?"Достигнут предел 2 минуты. Подтвердите отправку.":"Микрофон остановился. Проверьте запись перед отправкой.")
+      if(auto.Get() && !limit && bytes.length<maxBytes) await send()
+    } catch(e){if(token===generation) fail(e)}
+  }
+  function tick(){
+    timer=task.delay(0.5,()=>{
+      timer=undefined
+      if(phase!=="recording") return
+      if(!valid()) return fail(Error("Чат или модель изменились. Запись отменена."))
+      if(!capture?.Recording() || Date.now()-since>=maxSeconds*1000){void stop(true);return}
+      changed.Fire()
+      tick()
+    })
+  }
+  async function toggle(props:ComposerPillProps){
+    if(phase==="recording") return stop()
+    if(phase!=="idle") return
+    const token=++generation
+    session=props.sessionId
+    directory=composer.Directory()
+    if(!session){
+      draft=activeDraft()||""
+      draftAgent=composer.Agent()
+      draftVariant=composer.Model()?.variant
+    }
+    set("opening")
+    try {
+      if(!directory || !valid()) throw Error("Выберите локальную папку и модель OpenAI GPT-6.3 Astra.")
+      await rpc("check",{})
+      if(token!==generation) return
+      if(!valid()) throw Error("Чат или модель изменились.")
+      const handle=await audio.StartCaptureAsync({format:"wav",sampleRate:16000,channels:1,maxSeconds})
+      if(token!==generation){handle?.Cancel();return}
+      if(!handle) throw Error("Нет доступа к микрофону.")
+      capture=handle
+      since=Date.now()
+      set("recording")
+      tick()
+    } catch(e){if(token===generation) fail(e)}
+  }
+  const controls:{id:string,label:()=>string,run:(p:ComposerPillProps)=>void}[]=[]
+  function pill(id:string,label:()=>string,run:(p:ComposerPillProps)=>void){
+    controls.push({id,label,run})
+    ctx.AddComposerPill({id,show:props=>{
+      changed.Version()
+      if(draft || !props.sessionId || (session && session!==props.sessionId)) return null
+      const text=label()
+      return text?{label:text,tone:phase==="recording"?"danger":undefined}:null
+    },run})
+  }
+  pill("mic",()=>phase==="recording"?`■ Стоп ${Math.floor((Date.now()-since)/1000)} с`:
+    phase==="idle"?"🎙 Astra":phase==="review"?"":phase==="uploading"?"Передача записи…":phase==="creating"?"Создание чата…":phase==="transcribing"?"Расшифровка…":phase==="sending"?"Отправка…":"Подготовка…",toggle)
+  pill("mode",()=>phase==="idle"?(auto.Get()?"Автоотправка":"С подтверждением"):"",()=>{
+    if(phase==="idle"){auto.Set(!auto.Get());changed.Fire()}
+  })
+  pill("play",()=>phase==="review"?(playing?"■ Остановить":"Прослушать"):"",async()=>{
+    if(!clip || phase!=="review") return
+    if(playing) return stopPreview()
+    const preview={}
+    playing=preview
+    changed.Fire()
+    try {
+      const completed=await audio.PlayBytesAsync(clip,"audio/wav")
+      if(playing===preview && !completed)
+        toast.Error("Astra Voice","Проигрыватель прервал прослушивание. Запись можно прослушать повторно или отправить.")
+    }catch(e){
+      if(playing===preview){
+        const detail=String(e instanceof Error?e.message:e).slice(0,160)
+        toast.Error("Astra Voice",`Не удалось воспроизвести WAV: ${detail}`)
+      }
+    }finally{
+      if(playing===preview){playing=null;changed.Fire()}
+    }
+  })
+  pill("send",()=>phase==="review"?"Отправить":"",()=>send())
+  pill("voiceOnly",()=>phase==="review"&&transcriptFailed?"Только голос":"",()=>send(true))
+  pill("cancel",()=>phase==="review"?"Удалить":phase==="recording"||phase==="opening"||phase==="uploading"||phase==="transcribing"?"Отмена":"",reset)
+  ctx.AddSlot({id:"draft-voice",at:"new-session.composer.after",render:(view,props)=>{
+    changed.Version()
+    return ui.row({key:"draft-voice",gap:4,align:"center"},controls.flatMap(({id,label,run})=>{
+      const text=label()
+      if(!text)return []
+      return [ui.button({key:id,text,size:"small",variant:"ghost",label:text,
+        disabled:id==="mic" && phase!=="idle" && phase!=="recording",
+        onPress:view.Handler(()=>{
+          if(!draft || activeDraft()===draft) return run({sessionId:"",directory:props.directory||""})
+        })})]
+    }))
+  }})
+  function navigation(){
+    if(draft ? activeDraft()!==draft || app.Route().kind==="settings" : session && app.Route().sessionId!==session){
+      if(phase==="sending") fail(Error("Чат изменился. Проверьте отправку в исходном чате."))
+      else fail(Error("Чат изменился. Запись отменена."))
+    }
+  }
+  app.RouteChanged.Connect(navigation)
+  tabs.Changed.Connect(()=>{if(draft) navigation()})
+  ctx.Disposing.Connect(()=>{task.cancel(initialCleanup);task.cancel(cleanupTimer);reset()})
+})

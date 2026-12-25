@@ -1,0 +1,9 @@
+.superpowers/
+upstream/target/
+node_modules/
+*.wav
+*.tzf
+*.onnx
+*.exe
+*.log
+.local/
