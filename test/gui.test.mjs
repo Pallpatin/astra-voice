@@ -33,7 +33,7 @@ function setup({deny=false,reason='',missing=false}={}) {
       IsEmpty:()=>!state.image&&!state.text,Text:()=>state.text||'',SetText:s=>state.text=s,
       Submitted:{Connect:f=>state.submitted=f},
       SetSelection:(a,b)=>{assert.equal(a,b);assert.equal(a,(state.text||'').length)},
-      InsertText:s=>state.text=(state.text||'')+s,Focus(){}},
+       InsertText:s=>state.text=(state.text||'')+s,Focus(){state.focused=true}},
     Process:{RunAsync:async spec=>{
       assert.equal(spec.env.ASTRA_EXPECTED,state.text)
       state.onSubmit?.()
@@ -55,7 +55,7 @@ function setup({deny=false,reason='',missing=false}={}) {
       if(method==='local'){
         state.local={input,options}
         await state.onLocal?.()
-        return {ok:true,json:{output:{text:'распознано',reason:''}}}
+         return {ok:!state.localFails,json:{output:{text:'распознано',reason:''}}}
       }
       if(method==='chunk'){
         if(!input.id)state.parts=[]
@@ -225,7 +225,7 @@ test('format cycles independently on Astra and sends the persisted choice to rou
   await click('format')
   assert.equal(label(),'Формат: авто')
 })
-for(const draft of [false,true])test(`local text uses native submit with attachments: draft=${draft}`,async()=>{
+for(const draft of [false,true])test(`confirmed text goes straight into the editor: draft=${draft}`,async()=>{
   const {click,press,state,sent}=draft?newChat():setup()
   const run=press||click
   state.model='gpt-6.3-terra'
@@ -233,23 +233,55 @@ for(const draft of [false,true])test(`local text uses native submit with attachm
   state.text='черновик'
   state.image=true
   state.wav=new Uint8Array(100000)
-  await run('mic');await run('mic');await run('play')
-  assert.equal(state.played,1)
-  assert.equal(state.local,undefined)
-  assert.equal(state.text,'черновик')
-  state.reject=true
-  await run('send')
+  await run('mic');await run('mic')
+  assert.equal(state.text,'черновик\nраспознано')
   assert.equal(state.local.input.audio,'upload:test-id')
   assert.equal(state.local.options.timeout,120)
   assert.equal(state.released,'test-id')
-  assert.equal(state.text,'черновик')
   assert.equal(state.image,true)
-  await run('play');assert.equal(state.played,2)
-  state.reject=false
-  await run('send')
-  assert.equal(state.submits,1)
-  assert.deepEqual(state.delivered,{text:'черновик\nраспознано',image:true})
+  assert.equal(state.focused,true)
+  assert.equal(state.submits,undefined)
+  state.text='исправленный черновик'
+  state.focused=false
+  await run('mic');await run('mic')
+  assert.equal(state.text,'исправленный черновик\nраспознано')
+  assert.equal(state.image,true)
+  assert.equal(state.focused,true)
+  assert.equal(state.submits,undefined)
   assert.equal(state.created.length+sent.length,0)
+})
+test('failed local recognition can be retried without submitting',async()=>{
+  const {click,state,buttons,sent}=setup()
+  state.format='text'
+  state.text='черновик'
+  state.image=true
+  state.localFails=true
+  await click('mic');await click('mic')
+  assert.ok(state.local)
+  assert.equal(state.text,'черновик')
+  assert.equal(buttons.send.show(state).label,'Повторить')
+  state.localFails=false
+  await click('send')
+  assert.equal(state.text,'черновик\nраспознано')
+  assert.equal(state.image,true)
+  assert.equal(state.focused,true)
+  assert.equal(state.submits,undefined)
+  assert.equal(sent.length,0)
+})
+for(const auto of [false,true])test(`text capture at the limit goes into the editor: auto=${auto}`,async()=>{
+  const {click,state,sent}=setup()
+  state.format='text'
+  state.text='черновик'
+  state.image=true
+  if(auto)await click('mode')
+  await click('mic')
+  state.time=120000;state.tick()
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(state.text,'черновик\nраспознано')
+  assert.equal(state.image,true)
+  assert.equal(state.focused,true)
+  assert.equal(state.submits,undefined)
+  assert.equal(sent.length,0)
 })
 test('text auto submits once without creating a session; cancel leaves draft untouched',async()=>{
   const {press,state}=newChat()
@@ -271,13 +303,16 @@ test('cancelling an in-flight local transcription never changes the draft',async
   state.format='text'
   state.text='черновик'
   state.image=true
-  let finish
-  state.onLocal=()=>new Promise(resolve=>{finish=resolve})
-  await click('mic');await click('mic')
-  const sending=click('send')
+  let finish,started
+  const recognizing=new Promise(resolve=>{started=resolve})
+  state.onLocal=()=>new Promise(resolve=>{finish=resolve;started()})
+  await click('mic')
+  const stopping=click('mic')
+  await Promise.race([recognizing,stopping])
+  assert.ok(finish,'Стоп запускает распознавание')
   await click('cancel')
   finish()
-  await sending
+  await stopping
   assert.equal(state.text,'черновик')
   assert.equal(state.image,true)
   assert.equal(state.submits,undefined)
@@ -289,7 +324,7 @@ test('an edit during refused native submission is preserved without re-inserting
   state.image=true
   state.reject=true
   state.onSubmit=()=>{state.text+=' и правка'}
-  await click('mic');await click('mic');await click('send')
+  await click('mode');await click('mic');await click('mic')
   await click('send')
   assert.equal(state.text,'черновик\nраспознано и правка')
   assert.equal(state.image,true)
@@ -301,7 +336,7 @@ for(const hook of ['onRoute','onLocal'])test(`model change at ${hook} blocks the
   state[hook]=()=>{state.variant='low'}
   await click('mic')
   if(hook==='onRoute')assert.equal(state.opened,0)
-  else{await click('mic');await click('send');assert.ok(state.local)}
+  else{await click('mic');assert.ok(state.local)}
   assert.equal(state.submits,undefined)
   assert.equal(state.text,undefined)
   assert.equal(sent.length,0)

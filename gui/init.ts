@@ -119,6 +119,7 @@ export default plugin.defineWindow(ctx=>{
   let draft="", draftAgent:string|null=null
   let provider="", model="", variant:string|undefined
   let format:"audio"|"text"="audio"
+  let editText=false
   let beforeUncertainInsertion:string|undefined
   function activeDraft(){
     return tabs.List().find(t=>t.active && t.kind==="draft")?.id
@@ -143,6 +144,7 @@ export default plugin.defineWindow(ctx=>{
     capture=null
     stopPreview()
     clip=undefined
+    editText=false
     transcriptFailed=false
     beforeUncertainInsertion=undefined
     session=""
@@ -203,6 +205,15 @@ export default plugin.defineWindow(ctx=>{
       const addition=(initialText?"\n":"")+text.trim()
       expected=initialText+addition
       composer.InsertText(addition)
+      if(editText){
+        composer.Focus()
+        await task.wait()
+        if(token!==generation)return
+        if(!valid()){reset();return}
+        if(composer.Text()!==expected)throw Error("Проверьте текст в поле ввода.")
+        reset()
+        return
+      }
       await submitNative(token,expected)
     }catch(e){
       if(token!==generation)return
@@ -391,9 +402,11 @@ export default plugin.defineWindow(ctx=>{
       capture=null
       if(!valid() || bytes.length<=44) throw Error("Чат изменился или запись пустая.")
       clip=bytes
+      const automatic=auto.Get() && !limit && bytes.length<maxBytes
+      editText=format==="text" && !automatic
       set("review")
-      if(limit)toast.Info("Запись остановлена",bytes.length>=maxBytes?"Достигнут предел 2 минуты. Подтвердите отправку.":"Микрофон остановился. Проверьте запись перед отправкой.")
-      if(auto.Get() && !limit && bytes.length<maxBytes) await send()
+      if(limit)toast.Info("Запись остановлена",editText?"Проверьте текст в поле ввода.":bytes.length>=maxBytes?"Достигнут предел 2 минуты. Подтвердите отправку.":"Микрофон остановился. Проверьте запись перед отправкой.")
+      if(automatic || editText) await send()
     } catch(e){if(token===generation) fail(e)}
   }
   function tick(){
@@ -479,7 +492,7 @@ export default plugin.defineWindow(ctx=>{
       if(playing===preview){playing=null;changed.Fire()}
     }
   })
-  pill("send",()=>phase==="review"?"Отправить":"",()=>send())
+  pill("send",()=>phase==="review"?(editText?"Повторить":"Отправить"):"",()=>send())
   pill("voiceOnly",()=>phase==="review"&&transcriptFailed?"Только голос":"",()=>send(true))
   pill("cancel",()=>phase==="review"?"Удалить":phase==="recording"||phase==="opening"||phase==="uploading"||phase==="transcribing"?"Отмена":"",reset)
   ctx.AddSlot({id:"draft-voice",at:"new-session.composer.after",render:(view,props)=>{
