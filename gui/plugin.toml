@@ -1,0 +1,7 @@
+id = "astra-voice"
+name = "Astra Voice"
+version = "0.1.0"
+contract = "1.23"
+entry = "init.ts"
+description = "Голосовые сообщения GPT-6.3 Astra без транскрибации"
+capabilities = ["microphone", "server-rpc", "server-write"]
