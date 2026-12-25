@@ -4,7 +4,7 @@ let input=''
 for await(const chunk of process.stdin)input+=chunk
 const pcm=Buffer.from(input.trim(),'base64')
 assert.ok(pcm.length>16000)
-const wav=Buffer.alloc(44+pcm.length+16000)
+const wav=Buffer.alloc(44+(process.env.ASTRA_LONG_TEST==='1'?120*32000:pcm.length+16000))
 wav.write('RIFF')
 wav.writeUInt32LE(wav.length-8,4)
 wav.write('WAVEfmt ',8)
