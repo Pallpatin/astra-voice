@@ -1,4 +1,5 @@
 import {VoiceRpc} from './rpc.mjs'
+import {recognize} from './local.mjs'
 import {randomUUID,randomBytes,createHash,createCipheriv,createDecipheriv} from 'node:crypto'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
@@ -289,6 +290,22 @@ export default {
     }
     const rpc=await ctx.rpc.register(VoiceRpc,{
       check:async()=>({reason:await reason()}),
+      route:async({provider,model,mode})=>{
+        const text={format:'text',reason:''}
+        if(mode==='text')return text
+        if(!['auto','audio'].includes(mode))return {...text,reason:'Неизвестный формат диктовки.'}
+        const {data}=await ctx.model.list()
+        const target=data.find(m=>m.id===model&&m.providerID===provider)
+        const ready=astra(target)&&target.capabilities?.input?.includes('audio')&&
+          !check(target,typeof hook?.dispose==='function')
+        if(ready)return {format:'audio',reason:''}
+        return mode==='auto'?text:{...text,reason:'Для этой модели передача голоса не проверена. Выберите «Текст» или «Авто».'}
+      },
+      local:async({audio})=>{
+        const data=uploads.resolve(audio)
+        if(!validClip('ses_local',data))return {text:'',reason:'Запись недоступна или повреждена.'}
+        return recognize(Buffer.from(data,'base64'))
+      },
       chunk:async args=>uploads.chunk(args),
       release:async args=>uploads.release(args),
       prepare:async({session,audio,transcribe,folder,days})=>{

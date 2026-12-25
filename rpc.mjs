@@ -5,6 +5,8 @@ export const VoiceRpc = {
   id:'astra-voice',
   methods:{
     check:{input:strings(),output:strings('reason')},
+    route:{input:strings('provider','model','mode'),output:strings('format','reason')},
+    local:{input:strings('audio'),output:strings('text','reason')},
     chunk:{input:strings('id','index','data'),output:strings('id','reason')},
     release:{input:strings('id'),output:strings('reason')},
     prepare:{input:strings('session','audio','transcribe','folder','days'),output:strings('tag','reason')},
