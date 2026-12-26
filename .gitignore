@@ -2,8 +2,23 @@
 upstream/target/
 node_modules/
 *.wav
+
+# Local speech models, tokenizers and Python environments
+models/
+checkpoints/
+venv/
+.venv/
+*.ckpt
+*.model
+*.pt
+*.pth
+*.safetensors
+*.gguf
+*.bin
 *.tzf
 *.onnx
+*.onnx.data
+
 *.exe
 *.log
 .local/
