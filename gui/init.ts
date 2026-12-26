@@ -111,7 +111,8 @@ export default plugin.defineWindow(ctx=>{
       ])
     }
   })
-  const maxSeconds=120
+  const maxSeconds=120 // WAV capture for voice messages and TinyASR
+  const liveLimitMinutes=5
   let submitting=false
   composer.Submitted.Connect(e=>{
     if(submitting && (!e.sessionId || e.sessionId===session) && (!e.directory || e.directory===directory))reset()
@@ -192,6 +193,7 @@ export default plugin.defineWindow(ctx=>{
   function sameLiveComposer(stream:Live){
     return sameComposer() && activeTab()===stream.tab && app.Route().kind!=="settings"
   }
+  function liveLimitReached(){return Date.now()-since>=liveLimitMinutes*60000}
   function checkLive(stream:Live){
     if(!sameLiveComposer(stream) || !valid() || !unchangedLive(stream))
       throw Error("Чат, модель или черновик изменились. Диктовка остановлена.")
@@ -239,13 +241,13 @@ export default plugin.defineWindow(ctx=>{
     }
     if(result.state==="recording")return
     stream.id=""
-    limited=limited || result.limit==="yes" || Date.now()-since>=maxSeconds*1000
+    limited=limited || result.limit==="yes" || liveLimitReached()
     composer.Focus()
     if(auto.Get() && !limited && text){
       set("sending")
       await submitNative(stream.token,stream.base+stream.tail)
     }else{
-      if(limited)toast.Info("Достигнут предел 2 минуты","Проверьте текст в поле ввода.")
+      if(limited)toast.Info(`Достигнут предел ${liveLimitMinutes} минут`,"Проверьте текст в поле ввода.")
       reset()
     }
   }
@@ -266,7 +268,7 @@ export default plugin.defineWindow(ctx=>{
       if(live!==stream || phase!=="recording")return
       try{
         checkLive(stream)
-        if(Date.now()-since>=maxSeconds*1000)return void stopLive(stream,true)
+        if(liveLimitReached())return void stopLive(stream,true)
         const result=await rpc("livePoll",{id:stream.id})
         if(live!==stream || phase!=="recording")return
         await applyLive(stream,result)
@@ -543,7 +545,7 @@ export default plugin.defineWindow(ctx=>{
         // The text guard runs before and after each poll. This timer can run
         // in the same frame as a queued editor update.
         if(!sameLiveComposer(live) || !valid())return fail(Error("Чат или модель изменились. Диктовка остановлена."))
-        if(Date.now()-since>=maxSeconds*1000){void stopLive(live,true);return}
+        if(liveLimitReached()){void stopLive(live,true);return}
         changed.Fire()
         tick()
         return

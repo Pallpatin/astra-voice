@@ -82,14 +82,20 @@ class WorkerTests(unittest.TestCase):
                 expect("error", id="b", reason="ping_timeout")
                 self.assertTrue(capture.closed)
 
+                seconds = 31
                 send("start", "c")
                 expect("started", id="c")
                 capture = captures.get_nowait()
-                for seconds in range(34, 144, 10):
+                for seconds in range(41, 331, 10):
                     send("ping", "c")
                     send("check", "c")
                     expect("error", id="c", reason="invalid_command")
-                seconds = 144
+                seconds = 330
+                send("ping", "c")
+                send("check", "c")
+                expect("error", id="c", reason="invalid_command")
+                self.assertFalse(capture.closed)
+                seconds = 331
                 expect("final", id="c", text="", limit=True)
                 self.assertTrue(capture.closed)
 

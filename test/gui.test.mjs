@@ -337,8 +337,8 @@ for(const action of ['cancel','cancel-final','edit','stop'])test(`Desktop ${acti
     assert.equal(state.image,true)
   }
 })
-test('streaming replaces only its suffix and leaves the final text at 120 seconds',async()=>{
-  const {state,press,render}=newChat({streaming:true})
+for(const trigger of ['tick','poll'])test(`streaming continues past two minutes and leaves the text at five minutes (${trigger})`,async()=>{
+  const {state,press,render,errors}=newChat({streaming:true})
   state.format='text';state.prefs.automatic=true;state.text='draft';state.image=true
   state.liveStart=()=>({id:'stream'})
   state.livePoll=()=>({state:'recording',text:'часть',limit:'no'})
@@ -346,12 +346,18 @@ test('streaming replaces only its suffix and leaves the final text at 120 second
   await press('mic')
   await state.poll?.();await flush()
   assert.equal(state.text,'draft\nчасть')
-  state.time=119000
-  await state.poll();await flush()
-  assert.match(render().children[0].text,/119 с/)
-  state.time=120000
-  await state.poll();await flush()
+  for(const time of [120000,299000]){
+    state.time=time
+    await state[trigger]();await flush()
+    assert.match(render().children[0].text,/Стоп/)
+    assert.equal(state.text,'draft\nчасть')
+    assert.equal(state.submits,undefined)
+  }
+  state.time=300000
+  await state[trigger]();await flush()
+  assert.equal(state.liveCalls.at(-1).method,'liveStop')
   assert.equal(state.liveCalls.at(-1).options.timeout,20)
+  assert.match(errors[0],/5 минут/)
   assert.equal(state.text,'draft\nполный текст')
   assert.equal(state.image,true)
   assert.equal(state.focused,true)
@@ -394,7 +400,7 @@ test('cancelling live dictation removes only the dictated suffix',async()=>{
   assert.equal(state.image,true)
   assert.equal(state.liveCalls.at(-1).method,'liveCancel')
 })
-test('manual stop submits once and ignores the outstanding poll response',async()=>{
+test('manual stop after two minutes submits once and ignores the outstanding poll response',async()=>{
   const {state,click}=setup({streaming:true})
   state.format='text';state.prefs.automatic=true
   state.liveStart=()=>({id:'stream'})
@@ -402,13 +408,15 @@ test('manual stop submits once and ignores the outstanding poll response',async(
   state.livePoll=()=>new Promise(resolve=>response=resolve)
   state.liveStop=()=>({state:'final',text:'готово',limit:'no'})
   await click('mic')
+  state.time=119900
   state.poll()
+  state.time=120100
   await click('mic')
   response({state:'final',text:'устарело',limit:'no'})
   await flush()
+  assert.equal(state.submits,1)
   assert.equal(state.delivered.text,'готово')
   assert.equal(state.text,'')
-  assert.equal(state.submits,1)
   assert.deepEqual(state.liveCalls.map(call=>call.method),['liveReady','liveStart','livePoll','liveStop'])
 })
 test('idle microphone has only the icon in existing chats and drafts',()=>{
