@@ -17,6 +17,7 @@ import wave
 MODEL_ROOT = Path(r"D:\programms\AstraGigaAM\models")
 RATE = 16000
 CONTEXT_MS = 320
+BLOCK_MS = 80
 PACKET = RATE * CONTEXT_MS // 1000
 MAX_SECONDS = 120
 PING_SECONDS = 12
@@ -102,7 +103,7 @@ class Microphone:
         self.weighted_sum = 0
         self.stream = sd.RawInputStream(
             samplerate=rate, channels=1, dtype="int16",
-            blocksize=max(1, round(rate * 0.08)), callback=self.callback,
+            blocksize=max(1, round(rate * BLOCK_MS / 1000)), callback=self.callback,
         )
         try:
             self.stream.start()
@@ -178,6 +179,15 @@ class Inference:
         self.jobs.put((future, session, samples))
         return future
 
+    def warmup(self):
+        # Initialize CUDA kernels on the actual decoding thread before capture.
+        # The next session gets fresh state; no warm-up text reaches the UI.
+        token = object()
+        silence = array("h", [0]) * (RATE * BLOCK_MS // 1000)
+        for _ in range(3 * CONTEXT_MS // BLOCK_MS + 1):
+            self.submit(token, silence).result()
+        self.submit(token, None).result()
+
     def close(self):
         self.jobs.put(None)
 
@@ -214,10 +224,9 @@ def read_commands(stream, commands):
         commands.put(None)
 
 
-def serve(model, open_source, stdin, emit):
+def serve(inference, open_source, stdin, emit):
     commands = Queue()
     Thread(target=read_commands, args=(stdin, commands), daemon=True).start()
-    inference = Inference(model)
     session = None
     emit("ready")
     try:
@@ -338,12 +347,13 @@ def main():
             print(line, file=protocol, flush=True)
 
         try:
-            model = load_recognizer()
+            inference = Inference(load_recognizer())
+            inference.warmup()
         except Exception as error:
             reason = str(error) if isinstance(error, WorkerError) else "model_load_failed"
             emit("error", id=None, reason=reason)
             return 1
-        serve(model, open_source, sys.stdin, emit)
+        serve(inference, open_source, sys.stdin, emit)
     return 0
 
 

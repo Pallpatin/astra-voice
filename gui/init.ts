@@ -130,7 +130,7 @@ export default plugin.defineWindow(ctx=>{
   let capture:AudioCaptureHandle|null=null
   let clip:Uint8Array|undefined
   let timer:TaskHandle|undefined
-  type Live = {token:number,origin:string,tab:string|undefined,id:string,base:string,tail:string,empty:boolean,poll?:TaskHandle}
+  type Live = {token:number,origin:string,tab:string|undefined,id:string,base:string,tail:string,empty:boolean,poll?:TaskHandle,edit?:Promise<number>}
   let live:Live|undefined
   let playing:object|null=null
   function set(value:string){phase=value;changed.Fire()}
@@ -200,13 +200,23 @@ export default plugin.defineWindow(ctx=>{
     if(tail===stream.tail)return
     if(composer.SetSelection(stream.base.length,stream.base.length+stream.tail.length)===false)
       throw Error("Не удалось выделить текст диктовки.")
+    // Both selection and insertion are queued by the Desktop host. Composer.Text()
+    // in this callback still refers to the previous frame.
     composer.InsertText(tail)
     stream.tail=tail
-    if(!unchangedLive(stream))throw Error("Проверьте текст в поле ввода.")
   }
-  function cancel(){
+  async function cancel(){
     const stream=live
     try{
+      if(stream?.edit){
+        // Stop capture immediately and prevent a pending final from submitting.
+        // Check for user edits only after Desktop has applied our insertion.
+        live=undefined
+        set("stopping")
+        if(stream.id)void cancelLive(stream,stream.id)
+        await stream.edit
+        if(stream.token!==generation)return
+      }
       if(stream && sameLiveComposer(stream) && unchangedLive(stream))replaceLiveTail(stream,"")
     }catch{toast.Error("Astra Voice","Проверьте текст диктовки в исходном поле ввода.")}
     reset()
@@ -217,7 +227,16 @@ export default plugin.defineWindow(ctx=>{
       typeof result.text!=="string")
       throw Error("Некорректный ответ потоковой диктовки.")
     const text=result.text.trim()
-    replaceLiveTail(stream,text?(stream.base?"\n":"")+text:"")
+    const tail=text?(stream.base?"\n":"")+text:""
+    if(result.state==="final")set("stopping")
+    if(tail!==stream.tail){
+      replaceLiveTail(stream,tail)
+      stream.edit=task.wait()
+      await stream.edit
+      stream.edit=undefined
+      if(live!==stream || (result.state==="recording" && phase!=="recording"))return
+      checkLive(stream)
+    }
     if(result.state==="recording")return
     stream.id=""
     limited=limited || result.limit==="yes" || Date.now()-since>=maxSeconds*1000
@@ -236,8 +255,8 @@ export default plugin.defineWindow(ctx=>{
     if(stream.poll!==undefined)task.cancel(stream.poll)
     stream.poll=undefined
     try{
-      checkLive(stream)
       const result=await rpc("liveStop",{id:stream.id})
+      if(stream.edit)await stream.edit
       if(live===stream)await applyLive(stream,result,limited)
     }catch(e){if(live===stream)fail(e)}
   }
@@ -259,13 +278,14 @@ export default plugin.defineWindow(ctx=>{
     live=stream
     try{
       checkLive(stream)
-      await rpc("liveReady",{})
+      const ready=await rpc("liveReady",{})
       if(stream.token!==generation)return
       checkLive(stream)
-      const {id}=await rpc("liveStart",{})
-      if(typeof id!=="string" || !id)throw Error("Не удалось открыть потоковую диктовку.")
-      if(stream.token!==generation){await cancelLive(stream,id);return}
-      stream.id=id
+      if(typeof ready.id!=="string" || !ready.id)throw Error("Обновите плагин командой /reload.")
+      stream.id=ready.id
+      const {id}=await rpc("liveStart",{id:stream.id})
+      if(stream.token!==generation)return
+      if(id!==stream.id)throw Error("Не удалось открыть потоковую диктовку.")
       checkLive(stream)
       since=Date.now()
       set("recording")
@@ -520,7 +540,9 @@ export default plugin.defineWindow(ctx=>{
       timer=undefined
       if(phase!=="recording") return
       if(live){
-        try{checkLive(live)}catch(e){fail(e);return}
+        // The text guard runs before and after each poll. This timer can run
+        // in the same frame as a queued editor update.
+        if(!sameLiveComposer(live) || !valid())return fail(Error("Чат или модель изменились. Диктовка остановлена."))
         if(Date.now()-since>=maxSeconds*1000){void stopLive(live,true);return}
         changed.Fire()
         tick()

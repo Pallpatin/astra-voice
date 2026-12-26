@@ -49,9 +49,10 @@ try{
   pcm.copy(wav,44)
   await writeFile(path,wav)
   const start=Date.now()
-  assert.equal((await api.liveReady()).reason,'')
+  const ready=await api.liveReady()
+  assert.equal(ready.reason,'')
   console.log('Warmup ms:',Date.now()-start)
-  const {id,reason}=await api.liveStart()
+  const {id,reason}=await api.liveStart({id:ready.id})
   assert.equal(reason,'')
   const until=Date.now()+45000
   let result

@@ -4,7 +4,7 @@ import {readFileSync} from 'node:fs'
 import {stripTypeScriptTypes} from 'node:module'
 import {runInNewContext} from 'node:vm'
 
-function setup({deny=false,reason='',missing=false,streaming=false}={}) {
+function setup({deny=false,reason='',missing=false,streaming=false,deferEditor=false}={}) {
   const sent=[],errors=[],buttons={},state={sessionId:'ses_a',opened:0,played:0}
   const bytes=new Uint8Array(100).fill(123)
   const prefs=state.prefs={streaming}
@@ -13,6 +13,11 @@ function setup({deny=false,reason='',missing=false,streaming=false}={}) {
   state.archives=[]
   state.created=[]
   state.tab='draft-1'
+  // OpenCode 2.6.7 schedules both calls through composer_later; reads in
+  // the callback that requested the edit still see the previous frame.
+  const pendingEdits=[]
+  const edit=fn=>deferEditor?pendingEdits.push(fn):fn()
+  state.frame=()=>{for(const fn of pendingEdits.splice(0))fn()}
   const services={
     Tabs:{Changed:{Connect:f=>state.tabChanged=f},List:()=>[{kind:'draft',id:state.tab,active:true,server:'local'}],
       Open:spec=>{state.openedTab=spec;return 'tab-2'}},
@@ -33,12 +38,12 @@ function setup({deny=false,reason='',missing=false,streaming=false}={}) {
     Composer:{Model:()=>({providerId:state.provider||'openai',modelId:state.model||'gpt-6.3-astra',variant:state.variant||'high'}),Directory:()=>'dir',Agent:()=>'plan',Active:()=>true,
       IsEmpty:()=>!state.image&&!state.text,Text:()=>state.text||'',SetText:s=>state.text=s,
       Submitted:{Connect:f=>state.submitted=f},
-       SetSelection:(a,b)=>{state.selection=[a,b]},
-       InsertText:s=>{
+       SetSelection:(a,b)=>{edit(()=>{state.selection=[a,b]});return true},
+       InsertText:s=>edit(()=>{
          const text=state.text||''
          const [a,b]=state.selection||[text.length,text.length]
          state.text=text.slice(0,a)+s+text.slice(b)
-       },Focus(){state.focused=true}},
+       }),Focus(){state.focused=true}},
     Process:{RunAsync:async spec=>{
       assert.equal(spec.env.ASTRA_EXPECTED,state.text)
       state.onSubmit?.()
@@ -53,7 +58,7 @@ function setup({deny=false,reason='',missing=false,streaming=false}={}) {
      Server:{IsLocal:()=>true,RpcAsync:async(_,method,input,options)=>{
        if(method.startsWith('live')){
          state.liveCalls.push({method,input,options})
-         return {ok:true,json:{output:await state[method]?.()??{reason:''}}}
+         return {ok:true,json:{output:await state[method]?.()??{reason:'',id:'stream'}}}
        }
       if(method==='route'){
         state.routeInput=input
@@ -111,7 +116,10 @@ function setup({deny=false,reason='',missing=false,streaming=false}={}) {
     AddSettingsPage:p=>state.page=p,AddComposerPill:p=>buttons[p.id]=p,Disposing:{Connect(){}}}
   const src=readFileSync(new URL('../gui/init.ts',import.meta.url),'utf8')
   runInNewContext(stripTypeScriptTypes(src.replace(/^import .*$/gm,'').replace('export default ','')),
-     {plugin:{defineWindow:f=>f(ctx)},Date:{now:()=>state.time||0},task:{wait:async()=>{},delay(s,f){
+     {plugin:{defineWindow:f=>f(ctx)},Date:{now:()=>state.time||0},task:{wait:async()=>{
+       if(state.beforeFrame)await state.beforeFrame()
+       state.frame()
+     },delay(s,f){
        if(s===0.5)state.tick=f
        if(s===0.3)state.poll=f
      },cancel(){}},ui:new Proxy({},{get:()=>((props,children)=>({...props,children}))})})
@@ -239,11 +247,13 @@ test('cancelling an in-flight live opening releases the late session',async()=>{
   const {state,click}=setup({streaming:true})
   state.format='text'
   let opened
+  state.liveReady=()=>({id:'late'})
   state.liveStart=()=>new Promise(resolve=>opened=resolve)
   const start=click('mic')
   await flush()
   assert.equal(state.liveCalls[1]?.options.timeout,15)
   await click('cancel')
+  assert.equal(state.liveCalls[2]?.input.id,'late')
   opened({id:'late'})
   await start
   assert.equal(state.liveCalls[2]?.method,'liveCancel')
@@ -261,6 +271,71 @@ test('switching tabs during warmup blocks liveStart even for the same session',a
   ready({reason:''})
   await start
   assert.deepEqual(state.liveCalls.map(call=>call.method),['liveReady'])
+})
+for(const auto of [false,true])test(`deferred Desktop edits survive several live results and stop: auto=${auto}`,async()=>{
+  const {state,click,errors}=setup({streaming:true,deferEditor:true})
+  state.format='text';state.prefs.automatic=auto;state.text='🧰 Привет';state.image=true
+  const replies=['Новая','Новая фраза','Новая фраза здесь']
+  state.livePoll=()=>({state:'recording',text:replies.shift(),limit:'no'})
+  state.liveStop=()=>({state:'final',text:'Новая фраза здесь.',limit:'no'})
+  await click('mic')
+  for(const expected of [...replies]){
+    await state.poll()
+    state.frame()
+    assert.deepEqual(errors,[])
+    assert.equal(state.text,'🧰 Привет\n'+expected)
+    assert.equal(state.submits,undefined)
+    assert.equal(state.image,true)
+  }
+  await click('mic')
+  state.frame()
+  assert.deepEqual(errors,[])
+  assert.equal(auto?state.delivered.text:state.text,'🧰 Привет\nНовая фраза здесь.')
+  assert.equal(state.submits,auto?1:undefined)
+})
+test('cancelling in Desktop erases only the pending speech after the editor frame',async()=>{
+  const {state,click,errors}=setup({streaming:true,deferEditor:true})
+  state.format='text';state.text='уже написано'
+  state.livePoll=()=>({state:'recording',text:'фраза',limit:'no'})
+  await click('mic')
+  await state.poll()
+  state.frame()
+  await click('cancel')
+  state.frame()
+  assert.deepEqual(errors,[])
+  assert.equal(state.text,'уже написано')
+  assert.equal(state.liveCalls.at(-1).method,'liveCancel')
+})
+for(const action of ['cancel','cancel-final','edit','stop'])test(`Desktop ${action} while a dictation edit is queued`,async()=>{
+  const {state,click,errors}=setup({streaming:true,deferEditor:true})
+  state.format='text';state.prefs.automatic=true;state.text='🧰 подпись';state.image=true
+  state.livePoll=()=>({state:'recording',text:'часть',limit:'no'})
+  state.liveStop=()=>({state:'final',text:'полная фраза',limit:'no'})
+  await click('mic')
+  let release
+  state.beforeFrame=()=>new Promise(resolve=>{release=resolve})
+  const first=action==='cancel-final'?click('mic'):state.poll()
+  await flush()
+  assert.equal(typeof release,'function')
+  assert.equal(state.text,'🧰 подпись')
+  const second=click(action==='stop'?'mic':'cancel')
+  await flush()
+  assert.equal(state.liveCalls.at(-1).method,action==='stop'?'liveStop':'liveCancel')
+  state.beforeFrame=undefined
+  state.frame()
+  if(action==='edit')state.text='Моя правка'
+  release()
+  await Promise.all([first,second])
+  state.frame()
+  assert.deepEqual(errors,[])
+  if(action==='stop'){
+    assert.equal(state.submits,1)
+    assert.deepEqual(state.delivered,{text:'🧰 подпись\nполная фраза',image:true})
+  }else{
+    assert.equal(state.submits,undefined)
+    assert.equal(state.text,action==='edit'?'Моя правка':'🧰 подпись')
+    assert.equal(state.image,true)
+  }
 })
 test('streaming replaces only its suffix and leaves the final text at 120 seconds',async()=>{
   const {state,press,render}=newChat({streaming:true})

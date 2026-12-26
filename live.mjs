@@ -17,11 +17,22 @@ export function launchWorker(args=[]){
 // listener or start capture when warming the model.
 export function liveDictation(launch=launchWorker){
   let child,loading,active,idle,disposed=false
+  let ticket,lastPoll
+  function forgetPoll(){
+    clearTimeout(lastPoll?.timer)
+    lastPoll=undefined
+  }
+  function reserve(){
+    ticket={id:randomUUID(),until:Date.now()+15000}
+    return {reason:'',id:ticket.id}
+  }
   function shutdown(){
+    ticket=undefined
+    forgetPoll()
     clearTimeout(idle)
     const old=child
     child=undefined
-    loading?.resolve({reason:unavailable})
+    loading?.resolve({reason:unavailable,id:''})
     loading=undefined
     clearTimeout(active?.timer)
     active?.opening?.resolve({id:'',reason:unavailable})
@@ -55,7 +66,7 @@ export function liveDictation(launch=launchWorker){
   function receive(msg){
     if(loading){
       if(msg.event!=='ready')return shutdown()
-      loading.resolve({reason:''})
+      loading.resolve(reserve())
       loading=undefined
       standby()
       return
@@ -102,9 +113,22 @@ export function liveDictation(launch=launchWorker){
     })
   }
   function read({id},stop){
+    if(stop && lastPoll && lastPoll.id===id){
+      const {result}=lastPoll
+      forgetPoll()
+      return result
+    }
     const a=active
     if(!a || id!==a.id || a.opening || a.closing)return failure(missing)
-    if(a.final){clear();return a.final}
+    if(a.final){
+      // Stop can overtake delivery of the last poll response to the editor.
+      if(!stop){
+        forgetPoll()
+        lastPoll={id,result:a.final,timer:setTimeout(forgetPoll,5000).unref()}
+      }
+      clear()
+      return a.final
+    }
     if(stop){
       clearTimeout(a.timer)
       a.closing=wait(17000)
@@ -118,25 +142,28 @@ export function liveDictation(launch=launchWorker){
   return {
     dispose(){disposed=true;shutdown()},
     async liveReady(){
-      if(disposed)return {reason:unavailable}
-      if(loading)return loading.promise
-      if(active)return {reason:'Диктовка уже идёт в другом окне.'}
-      if(child){standby();return {reason:''}}
+      if(disposed)return {id:'',reason:unavailable}
+      if(loading || active)return {id:'',reason:'Диктовка уже запускается или идёт в другом окне.'}
+      if(child){standby();return reserve()}
       const pending=loading=wait(90000)
       try{connect(launch())}catch{shutdown()}
       return pending.promise
     },
-    async liveStart(){
-      if(!child || loading || active)return {id:'',reason:active?'Микрофон уже занят.':unavailable}
+    async liveStart({id}={}){
+      if(!child || loading || active || !ticket || ticket.id!==id || ticket.until<Date.now())
+        return {id:'',reason:active?'Микрофон уже занят.':unavailable}
+      ticket=undefined
       clearTimeout(idle)
       const opening=wait(10000)
-      active={id:randomUUID(),text:'',opening}
+      active={id,text:'',opening}
       send('start',active.id)
       return opening.promise
     },
     async livePoll(input){return read(input,false)},
     async liveStop(input){return read(input,true)},
     async liveCancel({id}){
+      if(ticket?.id===id)ticket=undefined
+      if(lastPoll?.id===id)forgetPoll()
       const a=active
       if(!a || a.id!==id)return {reason:''}
       if(a.final)clear()

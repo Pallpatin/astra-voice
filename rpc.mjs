@@ -4,8 +4,8 @@ function strings(...keys) {
 export const VoiceRpc = {
   id:'astra-voice',
   methods:{
-    liveReady:{input:strings(),output:strings('reason')},
-    liveStart:{input:strings(),output:strings('id','reason')},
+    liveReady:{input:strings(),output:strings('id','reason')},
+    liveStart:{input:strings('id'),output:strings('id','reason')},
     livePoll:{input:strings('id'),output:strings('state','text','limit','reason')},
     liveStop:{input:strings('id'),output:strings('state','text','limit','reason')},
     liveCancel:{input:strings('id'),output:strings('reason')},

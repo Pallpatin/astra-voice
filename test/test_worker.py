@@ -51,7 +51,7 @@ class WorkerTests(unittest.TestCase):
 
         worker = threading.Thread(
             target=giga_worker.serve,
-            args=(Model(), Capture, iter(commands.get, None),
+            args=(giga_worker.Inference(Model()), Capture, iter(commands.get, None),
                   lambda event, **fields: output.put({"event": event, **fields})),
             daemon=True,
         )
@@ -133,7 +133,7 @@ class WorkerTests(unittest.TestCase):
 
         worker = threading.Thread(
             target=giga_worker.serve,
-            args=(Model(), Capture, iter(commands.get, None),
+            args=(giga_worker.Inference(Model()), Capture, iter(commands.get, None),
                   lambda event, **fields: output.put({"event": event, **fields})),
             daemon=True,
         )
@@ -164,21 +164,30 @@ class WorkerTests(unittest.TestCase):
             script = """
 import os
 import giga_worker
+import threading
 
 class Model:
     def __init__(self):
         print("Python library output", flush=True)
         os.write(1, b"Native library output\\n")
+        self.primed_on = None
 
     def reset_state(self):
         self.samples = 0
 
     def transcribe_partial(self, samples):
+        if not any(samples):
+            assert len(samples) == 1280
+            self.primed_on = threading.get_ident()
+            return "не вставлять"
+        assert self.primed_on == threading.get_ident(), "first microphone packet ran before GPU warm-up"
         assert all(sample == 0.5 for sample in samples)
         self.samples += len(samples)
         return "Привет" if self.samples == 5120 else " мир"
 
     def flush(self):
+        if not self.samples:
+            return "прогрев"
         assert self.samples == 6400
         return "!"
 
@@ -204,15 +213,13 @@ raise SystemExit(giga_worker.main())
                     for session_id in ("first", "second"):
                         worker.stdin.write(json.dumps({"cmd": "start", "id": session_id}) + "\n")
                         worker.stdin.flush()
-                        self.assertEqual(
-                            [output.get(timeout=5) for _ in range(4)],
-                            [
-                                {"event": "started", "id": session_id},
-                                {"event": "partial", "id": session_id, "text": "Привет"},
-                                {"event": "partial", "id": session_id, "text": "Привет мир"},
-                                {"event": "final", "id": session_id, "text": "Привет мир!", "limit": False},
-                            ],
-                        )
+                        for expected in [
+                            {"event": "started", "id": session_id},
+                            {"event": "partial", "id": session_id, "text": "Привет"},
+                            {"event": "partial", "id": session_id, "text": "Привет мир"},
+                            {"event": "final", "id": session_id, "text": "Привет мир!", "limit": False},
+                        ]:
+                            self.assertEqual(output.get(timeout=5), expected)
                     worker.stdin.close()
                     self.assertEqual(worker.wait(timeout=5), 0)
                     self.assertIsNone(output.get(timeout=5))
