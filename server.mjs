@@ -1,5 +1,6 @@
 import {VoiceRpc} from './rpc.mjs'
 import {recognize} from './local.mjs'
+import {liveDictation} from './live.mjs'
 import {randomUUID,randomBytes,createHash,createCipheriv,createDecipheriv} from 'node:crypto'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
@@ -288,7 +289,9 @@ export default {
       const {data}=await ctx.model.list()
       return check(data.find(astra),typeof hook?.dispose==='function')
     }
+    const {dispose:closeLive,...live}=liveDictation()
     const rpc=await ctx.rpc.register(VoiceRpc,{
+      ...live,
       check:async()=>({reason:await reason()}),
       route:async({provider,model,mode})=>{
         const text={format:'text',reason:''}
@@ -353,6 +356,6 @@ export default {
         return {text:q.stage(session,audio,transcript.trim()),reason:''}
       }
     })
-    return ()=>{uploads.dispose();prompt.dispose();q.dispose();context.dispose();hook?.dispose();http?.dispose();generateHook?.dispose();rpc.dispose()}
+    return ()=>{closeLive();uploads.dispose();prompt.dispose();q.dispose();context.dispose();hook?.dispose();http?.dispose();generateHook?.dispose();rpc.dispose()}
   }
 }
