@@ -205,6 +205,11 @@ function newChat(){
   }
   return {...test,press,render}
 }
+test('idle microphone has only the icon in existing chats and drafts',()=>{
+  const {buttons,state}=setup()
+  assert.equal(buttons.mic.show(state).label,'🎙')
+  assert.equal(newChat().render().children.find(c=>c.key==='mic').text,'🎙')
+})
 test('format cycles independently on Astra and sends the persisted choice to route',async()=>{
   const {click,buttons,state}=setup()
   const label=()=>buttons.format.show(state).label

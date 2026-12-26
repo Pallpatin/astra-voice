@@ -458,11 +458,11 @@ export default plugin.defineWindow(ctx=>{
       changed.Version()
       if(draft || !props.sessionId || (session && session!==props.sessionId)) return null
       const text=label()
-      return text?{label:text,tone:phase==="recording"?"danger":undefined}:null
+      return text?{label:text,title:text==="🎙"?"Начать запись":undefined,tone:phase==="recording"?"danger":undefined}:null
     },run})
   }
   pill("mic",()=>phase==="recording"?`■ Стоп ${Math.floor((Date.now()-since)/1000)} с`:
-    phase==="idle"?"🎙 Astra":phase==="review"?"":phase==="uploading"?"Передача записи…":phase==="creating"?"Создание чата…":phase==="transcribing"?"Расшифровка…":phase==="sending"?"Отправка…":"Подготовка…",toggle)
+    phase==="idle"?"🎙":phase==="review"?"":phase==="uploading"?"Передача записи…":phase==="creating"?"Создание чата…":phase==="transcribing"?"Расшифровка…":phase==="sending"?"Отправка…":"Подготовка…",toggle)
   pill("mode",()=>phase==="idle"?(auto.Get()?"Автоотправка":"С подтверждением"):"",()=>{
     if(phase==="idle"){auto.Set(!auto.Get());changed.Fire()}
   })
@@ -500,7 +500,7 @@ export default plugin.defineWindow(ctx=>{
     return ui.row({key:"draft-voice",gap:4,align:"center"},controls.flatMap(({id,label,run})=>{
       const text=label()
       if(!text)return []
-      return [ui.button({key:id,text,size:"small",variant:"ghost",label:text,
+        return [ui.button({key:id,text,size:"small",variant:"ghost",label:text==="🎙"?"Начать запись":text,
         disabled:id==="mic" && phase!=="idle" && phase!=="recording",
         onPress:view.Handler(()=>{
           if(!draft || activeDraft()===draft) return run({sessionId:"",directory:props.directory||""})
