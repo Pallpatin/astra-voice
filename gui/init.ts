@@ -50,6 +50,7 @@ export default plugin.defineWindow(ctx=>{
   const server=ctx.GetService("Server")
   const toast=ctx.GetService("Toast")
   const auto=ctx.GetService("Store").Value("automatic",false)
+  const streaming=ctx.GetService("Store").Value("streaming",true)
   const formatMode=ctx.GetService("Store").Value("format","auto")
   const formats=["auto","audio","text"] as const
   const formatLabels=["Формат: авто","Голос","Текст"]
@@ -90,6 +91,7 @@ export default plugin.defineWindow(ctx=>{
       }
       return ui.settingsList({key:"voice-settings"},[
         toggleRow("automatic","Автоматическая отправка","Отправлять по нажатию «Стоп» без прослушивания.",auto),
+        toggleRow("streaming","Потоковая диктовка GigaAM (GPU)","Только для формата «Текст». Выключите, чтобы использовать TinyASR.",streaming),
         toggleRow("transcribe","Отображать расшифровку","Дополнительный запрос к Astra. Текст останется в истории чата.",transcribe),
         toggleRow("archive","Сохранять голосовые сообщения","Только отправленные WAV. Отключение не удалит старые файлы.",save),
         ui.settingsRow({id:"folder",title:"Папка архива",description:`${archiveRoot()}/Astra Voice`},
@@ -124,9 +126,12 @@ export default plugin.defineWindow(ctx=>{
   function activeDraft(){
     return tabs.List().find(t=>t.active && t.kind==="draft")?.id
   }
+  function activeTab(){return tabs.List().find(t=>t.active)?.id}
   let capture:AudioCaptureHandle|null=null
   let clip:Uint8Array|undefined
   let timer:TaskHandle|undefined
+  type Live = {token:number,origin:string,tab:string|undefined,id:string,base:string,tail:string,empty:boolean,poll?:TaskHandle}
+  let live:Live|undefined
   let playing:object|null=null
   function set(value:string){phase=value;changed.Fire()}
   function stopPreview(){
@@ -140,6 +145,10 @@ export default plugin.defineWindow(ctx=>{
     generation++
     if(timer!==undefined) task.cancel(timer)
     timer=undefined
+    const stream=live
+    live=undefined
+    if(stream?.poll!==undefined)task.cancel(stream.poll)
+    if(stream?.id)void cancelLive(stream,stream.id)
     capture?.Cancel()
     capture=null
     stopPreview()
@@ -166,11 +175,108 @@ export default plugin.defineWindow(ctx=>{
     toast.Error("Astra Voice",e instanceof Error?e.message:"Не удалось обработать запись.")
   }
   async function rpc(method:string,input:Record<string,string>){
-    const res=await server.RpcAsync("astra-voice",method,input,{directory,timeout:method==="local"?120:method==="transcribe"?100:15})
+    const timeout=method==="local"?120:method==="transcribe"||method==="liveReady"?100:method==="liveStop"?20:15
+    const res=await server.RpcAsync("astra-voice",method,input,{directory,timeout})
     const out=res.json?.output
     if(!res.ok || !out) throw Error("Сервер Astra Voice недоступен. Проверьте подключение плагина.")
     if(out.reason) throw Error(out.reason)
     return out
+  }
+  async function cancelLive(stream:Live,id:string){
+    try{await server.RpcAsync("astra-voice","liveCancel",{id},{directory:stream.origin,timeout:15})}catch{}
+  }
+  function unchangedLive(stream:Live){
+    return composer.Text()===stream.base+stream.tail &&
+      composer.IsEmpty()===(stream.empty && !stream.tail)
+  }
+  function sameLiveComposer(stream:Live){
+    return sameComposer() && activeTab()===stream.tab && app.Route().kind!=="settings"
+  }
+  function checkLive(stream:Live){
+    if(!sameLiveComposer(stream) || !valid() || !unchangedLive(stream))
+      throw Error("Чат, модель или черновик изменились. Диктовка остановлена.")
+  }
+  function replaceLiveTail(stream:Live,tail:string){
+    if(tail===stream.tail)return
+    if(composer.SetSelection(stream.base.length,stream.base.length+stream.tail.length)===false)
+      throw Error("Не удалось выделить текст диктовки.")
+    composer.InsertText(tail)
+    stream.tail=tail
+    if(!unchangedLive(stream))throw Error("Проверьте текст в поле ввода.")
+  }
+  function cancel(){
+    const stream=live
+    try{
+      if(stream && sameLiveComposer(stream) && unchangedLive(stream))replaceLiveTail(stream,"")
+    }catch{toast.Error("Astra Voice","Проверьте текст диктовки в исходном поле ввода.")}
+    reset()
+  }
+  async function applyLive(stream:Live,result:{state?:string,text?:string,limit?:string},limited=false){
+    checkLive(stream)
+    if((result.state!=="final" && (result.state!=="recording" || phase!=="recording")) ||
+      typeof result.text!=="string")
+      throw Error("Некорректный ответ потоковой диктовки.")
+    const text=result.text.trim()
+    replaceLiveTail(stream,text?(stream.base?"\n":"")+text:"")
+    if(result.state==="recording")return
+    stream.id=""
+    limited=limited || result.limit==="yes" || Date.now()-since>=maxSeconds*1000
+    composer.Focus()
+    if(auto.Get() && !limited && text){
+      set("sending")
+      await submitNative(stream.token,stream.base+stream.tail)
+    }else{
+      if(limited)toast.Info("Достигнут предел 2 минуты","Проверьте текст в поле ввода.")
+      reset()
+    }
+  }
+  async function stopLive(stream:Live,limited=false){
+    if(phase!=="recording")return
+    set("stopping")
+    if(stream.poll!==undefined)task.cancel(stream.poll)
+    stream.poll=undefined
+    try{
+      checkLive(stream)
+      const result=await rpc("liveStop",{id:stream.id})
+      if(live===stream)await applyLive(stream,result,limited)
+    }catch(e){if(live===stream)fail(e)}
+  }
+  function pollLive(stream:Live){
+    stream.poll=task.delay(0.3,async()=>{
+      stream.poll=undefined
+      if(live!==stream || phase!=="recording")return
+      try{
+        checkLive(stream)
+        if(Date.now()-since>=maxSeconds*1000)return void stopLive(stream,true)
+        const result=await rpc("livePoll",{id:stream.id})
+        if(live!==stream || phase!=="recording")return
+        await applyLive(stream,result)
+        if(live===stream && phase==="recording")pollLive(stream)
+      }catch(e){if(live===stream)fail(e)}
+    })
+  }
+  async function openLive(stream:Live){
+    live=stream
+    try{
+      checkLive(stream)
+      await rpc("liveReady",{})
+      if(stream.token!==generation)return
+      checkLive(stream)
+      const {id}=await rpc("liveStart",{})
+      if(typeof id!=="string" || !id)throw Error("Не удалось открыть потоковую диктовку.")
+      if(stream.token!==generation){await cancelLive(stream,id);return}
+      stream.id=id
+      checkLive(stream)
+      since=Date.now()
+      set("recording")
+      pollLive(stream)
+      tick()
+    }catch(e){
+      if(live===stream){
+        const detail=e instanceof Error?e.message:"Не удалось открыть потоковую диктовку."
+        fail(Error(stream.id?detail:`${detail} Вы можете выбрать TinyASR в настройках Astra Voice.`))
+      }
+    }
   }
   async function submitNative(token:number,expected:string){
     composer.Focus()
@@ -413,6 +519,13 @@ export default plugin.defineWindow(ctx=>{
     timer=task.delay(0.5,()=>{
       timer=undefined
       if(phase!=="recording") return
+      if(live){
+        try{checkLive(live)}catch(e){fail(e);return}
+        if(Date.now()-since>=maxSeconds*1000){void stopLive(live,true);return}
+        changed.Fire()
+        tick()
+        return
+      }
       if(!valid()) return fail(Error("Чат или модель изменились. Запись отменена."))
       if(!capture?.Recording() || Date.now()-since>=maxSeconds*1000){void stop(true);return}
       changed.Fire()
@@ -420,7 +533,7 @@ export default plugin.defineWindow(ctx=>{
     })
   }
   async function toggle(props:ComposerPillProps){
-    if(phase==="recording") return stop()
+    if(phase==="recording") return live?stopLive(live):stop()
     if(phase!=="idle") return
     const token=++generation
     session=props.sessionId
@@ -436,11 +549,13 @@ export default plugin.defineWindow(ctx=>{
     set("opening")
     try {
       if(!directory || !valid()) throw Error("Выберите модель в локальном чате.")
+      const editor={base:composer.Text(),empty:composer.IsEmpty(),tab:activeTab()}
       const route=await rpc("route",{provider,model,mode:formats[formatIndex()]})
       if(token!==generation) return
       if(!valid()) throw Error("Чат или модель изменились.")
       if(route.format!=="audio" && route.format!=="text") throw Error("Не удалось определить формат отправки.")
       format=route.format
+      if(format==="text" && streaming.Get())return openLive({token,origin:directory,id:"",tail:"",...editor})
       const handle=await audio.StartCaptureAsync({format:"wav",sampleRate:16000,channels:1,maxSeconds})
       if(token!==generation){handle?.Cancel();return}
       if(!handle) throw Error("Нет доступа к микрофону.")
@@ -494,7 +609,8 @@ export default plugin.defineWindow(ctx=>{
   })
   pill("send",()=>phase==="review"?(editText?"Повторить":"Отправить"):"",()=>send())
   pill("voiceOnly",()=>phase==="review"&&transcriptFailed?"Только голос":"",()=>send(true))
-  pill("cancel",()=>phase==="review"?"Удалить":phase==="recording"||phase==="opening"||phase==="uploading"||phase==="transcribing"?"Отмена":"",reset)
+  pill("cancel",()=>phase==="review"?"Удалить":phase==="recording"||phase==="opening"||phase==="uploading"||phase==="transcribing"||
+    (phase==="stopping" && live)?"Отмена":"",cancel)
   ctx.AddSlot({id:"draft-voice",at:"new-session.composer.after",render:(view,props)=>{
     changed.Version()
     return ui.row({key:"draft-voice",gap:4,align:"center"},controls.flatMap(({id,label,run})=>{
@@ -508,12 +624,13 @@ export default plugin.defineWindow(ctx=>{
     }))
   }})
   function navigation(){
-    if(draft ? activeDraft()!==draft || app.Route().kind==="settings" : session && app.Route().sessionId!==session){
+    if(live ? !sameLiveComposer(live) :
+      draft ? activeDraft()!==draft || app.Route().kind==="settings" : session && app.Route().sessionId!==session){
       if(phase==="sending") fail(Error("Чат изменился. Проверьте отправку в исходном чате."))
       else fail(Error("Чат изменился. Запись отменена."))
     }
   }
   app.RouteChanged.Connect(navigation)
-  tabs.Changed.Connect(()=>{if(draft) navigation()})
+  tabs.Changed.Connect(()=>{if(draft || live) navigation()})
   ctx.Disposing.Connect(()=>{task.cancel(initialCleanup);task.cancel(cleanupTimer);reset()})
 })

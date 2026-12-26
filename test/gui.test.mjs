@@ -4,10 +4,11 @@ import {readFileSync} from 'node:fs'
 import {stripTypeScriptTypes} from 'node:module'
 import {runInNewContext} from 'node:vm'
 
-function setup({deny=false,reason='',missing=false}={}) {
+function setup({deny=false,reason='',missing=false,streaming=false}={}) {
   const sent=[],errors=[],buttons={},state={sessionId:'ses_a',opened:0,played:0}
   const bytes=new Uint8Array(100).fill(123)
-  const prefs=state.prefs={}
+  const prefs=state.prefs={streaming}
+  state.liveCalls=[]
   state.requests=[]
   state.archives=[]
   state.created=[]
@@ -32,8 +33,12 @@ function setup({deny=false,reason='',missing=false}={}) {
     Composer:{Model:()=>({providerId:state.provider||'openai',modelId:state.model||'gpt-6.3-astra',variant:state.variant||'high'}),Directory:()=>'dir',Agent:()=>'plan',Active:()=>true,
       IsEmpty:()=>!state.image&&!state.text,Text:()=>state.text||'',SetText:s=>state.text=s,
       Submitted:{Connect:f=>state.submitted=f},
-      SetSelection:(a,b)=>{assert.equal(a,b);assert.equal(a,(state.text||'').length)},
-       InsertText:s=>state.text=(state.text||'')+s,Focus(){state.focused=true}},
+       SetSelection:(a,b)=>{state.selection=[a,b]},
+       InsertText:s=>{
+         const text=state.text||''
+         const [a,b]=state.selection||[text.length,text.length]
+         state.text=text.slice(0,a)+s+text.slice(b)
+       },Focus(){state.focused=true}},
     Process:{RunAsync:async spec=>{
       assert.equal(spec.env.ASTRA_EXPECTED,state.text)
       state.onSubmit?.()
@@ -45,7 +50,11 @@ function setup({deny=false,reason='',missing=false}={}) {
       return {ok:true,stdout:'sent'}
     }},
     Toast:{Error:(m,detail)=>errors.push(detail||m),Info:m=>errors.push(m)},
-    Server:{IsLocal:()=>true,RpcAsync:async(_,method,input,options)=>{
+     Server:{IsLocal:()=>true,RpcAsync:async(_,method,input,options)=>{
+       if(method.startsWith('live')){
+         state.liveCalls.push({method,input,options})
+         return {ok:true,json:{output:await state[method]?.()??{reason:''}}}
+       }
       if(method==='route'){
         state.routeInput=input
         state.routeCalls=(state.routeCalls||0)+1
@@ -102,7 +111,10 @@ function setup({deny=false,reason='',missing=false}={}) {
     AddSettingsPage:p=>state.page=p,AddComposerPill:p=>buttons[p.id]=p,Disposing:{Connect(){}}}
   const src=readFileSync(new URL('../gui/init.ts',import.meta.url),'utf8')
   runInNewContext(stripTypeScriptTypes(src.replace(/^import .*$/gm,'').replace('export default ','')),
-    {plugin:{defineWindow:f=>f(ctx)},Date:{now:()=>state.time||0},task:{wait:async()=>{},delay(s,f){if(s===0.5)state.tick=f},cancel(){}},ui:new Proxy({},{get:()=>((props,children)=>({...props,children}))})})
+     {plugin:{defineWindow:f=>f(ctx)},Date:{now:()=>state.time||0},task:{wait:async()=>{},delay(s,f){
+       if(s===0.5)state.tick=f
+       if(s===0.3)state.poll=f
+     },cancel(){}},ui:new Proxy({},{get:()=>((props,children)=>({...props,children}))})})
   const click=k=>buttons[k].run(state)
   return {click,sent,errors,state,buttons}
 }
@@ -192,8 +204,8 @@ test('review does not submit until confirmed, cancellation and rejected submit p
   await click('send')
   assert.equal(state.submits,1)
 })
-function newChat(){
-  const test=setup()
+function newChat(options){
+  const test=setup(options)
   const {state}=test
   state.sessionId=undefined
   const render=()=>state.slot?.at==='new-session.composer.after'?
@@ -205,6 +217,125 @@ function newChat(){
   }
   return {...test,press,render}
 }
+const flush=()=>new Promise(resolve=>setImmediate(resolve))
+test('default streaming warms up before opening in a draft and cancel prevents microphone access',async()=>{
+  const {state,press}=newChat()
+  delete state.prefs.streaming
+  state.format='text'
+  let ready
+  state.liveReady=()=>new Promise(resolve=>ready=resolve)
+  const start=press('mic')
+  await flush()
+  assert.equal(state.liveCalls[0]?.method,'liveReady')
+  assert.equal(state.liveCalls[0].options.timeout,100)
+  assert.match(state.slot.render({Handler:f=>f},{directory:'dir'}).children[0].text,/Подготовка/)
+  await press('cancel')
+  ready({reason:''})
+  await start
+  assert.deepEqual(state.liveCalls.map(call=>call.method),['liveReady'])
+  assert.equal(state.opened,0)
+})
+test('cancelling an in-flight live opening releases the late session',async()=>{
+  const {state,click}=setup({streaming:true})
+  state.format='text'
+  let opened
+  state.liveStart=()=>new Promise(resolve=>opened=resolve)
+  const start=click('mic')
+  await flush()
+  assert.equal(state.liveCalls[1]?.options.timeout,15)
+  await click('cancel')
+  opened({id:'late'})
+  await start
+  assert.equal(state.liveCalls[2]?.method,'liveCancel')
+  assert.equal(state.liveCalls[2].input.id,'late')
+})
+test('switching tabs during warmup blocks liveStart even for the same session',async()=>{
+  const {state,click}=setup({streaming:true})
+  state.format='text'
+  let ready
+  state.liveReady=()=>new Promise(resolve=>ready=resolve)
+  const start=click('mic')
+  await flush()
+  state.tab='other-tab'
+  state.tabChanged()
+  ready({reason:''})
+  await start
+  assert.deepEqual(state.liveCalls.map(call=>call.method),['liveReady'])
+})
+test('streaming replaces only its suffix and leaves the final text at 120 seconds',async()=>{
+  const {state,press,render}=newChat({streaming:true})
+  state.format='text';state.prefs.automatic=true;state.text='draft';state.image=true
+  state.liveStart=()=>({id:'stream'})
+  state.livePoll=()=>({state:'recording',text:'часть',limit:'no'})
+  state.liveStop=()=>({state:'final',text:'полный текст',limit:'no'})
+  await press('mic')
+  await state.poll?.();await flush()
+  assert.equal(state.text,'draft\nчасть')
+  state.time=119000
+  await state.poll();await flush()
+  assert.match(render().children[0].text,/119 с/)
+  state.time=120000
+  await state.poll();await flush()
+  assert.equal(state.liveCalls.at(-1).options.timeout,20)
+  assert.equal(state.text,'draft\nполный текст')
+  assert.equal(state.image,true)
+  assert.equal(state.focused,true)
+  assert.equal(state.submits,undefined)
+})
+test('streaming stops when the editor changes during a poll without undoing edits',async()=>{
+  const {state,click}=setup({streaming:true})
+  state.format='text';state.prefs.automatic=true
+  state.liveStart=()=>({id:'stream'})
+  let response
+  state.livePoll=()=>new Promise(resolve=>response=resolve)
+  await click('mic')
+  state.poll?.()
+  state.text='ручная правка'
+  assert.equal(typeof response,'function')
+  response({state:'final',text:'устарело',limit:'no'})
+  await flush()
+  assert.equal(state.text,'ручная правка')
+  assert.equal(state.liveCalls.at(-1).method,'liveCancel')
+  assert.equal(state.submits,undefined)
+})
+test('streaming failure before opening offers TinyASR without capturing audio',async()=>{
+  const {state,click,errors}=setup({streaming:true})
+  state.format='text'
+  state.liveReady=()=>({reason:'Модель недоступна'})
+  await click('mic')
+  assert.match(errors[0]??'',/Модель недоступна.*TinyASR/)
+  assert.equal(state.opened,0)
+  assert.deepEqual(state.liveCalls.map(call=>call.method),['liveReady'])
+})
+test('cancelling live dictation removes only the dictated suffix',async()=>{
+  const {state,click}=setup({streaming:true})
+  state.format='text';state.text='подпись';state.image=true
+  state.liveStart=()=>({id:'stream'})
+  state.livePoll=()=>({state:'recording',text:'часть',limit:'no'})
+  await click('mic')
+  await state.poll();await flush()
+  await click('cancel')
+  assert.equal(state.text,'подпись')
+  assert.equal(state.image,true)
+  assert.equal(state.liveCalls.at(-1).method,'liveCancel')
+})
+test('manual stop submits once and ignores the outstanding poll response',async()=>{
+  const {state,click}=setup({streaming:true})
+  state.format='text';state.prefs.automatic=true
+  state.liveStart=()=>({id:'stream'})
+  let response
+  state.livePoll=()=>new Promise(resolve=>response=resolve)
+  state.liveStop=()=>({state:'final',text:'готово',limit:'no'})
+  await click('mic')
+  state.poll()
+  await click('mic')
+  response({state:'final',text:'устарело',limit:'no'})
+  await flush()
+  assert.equal(state.delivered.text,'готово')
+  assert.equal(state.text,'')
+  assert.equal(state.submits,1)
+  assert.deepEqual(state.liveCalls.map(call=>call.method),['liveReady','liveStart','livePoll','liveStop'])
+})
 test('idle microphone has only the icon in existing chats and drafts',()=>{
   const {buttons,state}=setup()
   assert.equal(buttons.mic.show(state).label,'🎙')
